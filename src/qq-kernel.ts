@@ -452,17 +452,13 @@ export class QQKernelBridge {
     messageIds: Set<string>
     originRequestId?: string
   }> = []
-  private readonly pendingUnassigned: Array<{
+  private readonly pendingUnassigned: Array<PendingSendExpectation & {
     conversationId: string
     pending: ReturnType<typeof deferred<MsgRecord>>
     accepted: ReturnType<typeof deferred<void>>
     minimumStatus: number
     startedAt: number
-    expectedText?: string
-    expectedMediaName?: string
-    expectedMediaKind?: 'image' | 'video' | 'file' | 'voice' | 'sticker'
-    /** 群文件走 0x6d9_4 发布后，回包消息用文件 UUID 指认，文件名可能已被 QQ 改名。 */
-    expectedFileUuid?: string
+    expectedSequence?: string
     originRequestId?: string
     assignedMessageId?: string
   }> = []
@@ -2396,7 +2392,10 @@ export class QQKernelBridge {
     }
     const cleanup: string[] = []
     const sentMediaPaths: Array<string | undefined> = []
-    let voicePtt: { filePath: string, duration: number } | undefined
+    let voicePtt: { filePath: string, duration: number, md5: string } | undefined
+    let expectedSticker: PendingStickerExpectation | undefined
+    let firstMediaFileUuid: string | undefined
+    let firstMediaMd5: string | undefined
     let preserveUntil: number | undefined
     try {
       if (manifest.sticker && content.media.length) throw new Error('a message cannot contain both sticker and media')
@@ -2405,6 +2404,7 @@ export class QQKernelBridge {
       }
       if (manifest.sticker?.kind === 'sysface') {
         this.rememberSticker(stickerFromReference(manifest.sticker))
+        expectedSticker = { kind: 'sysface', faceId: Number(manifest.sticker.faceId) }
         protocolParts.push({ kind: 'face', face: {
           faceId: Number(manifest.sticker.faceId), faceType: manifest.sticker.faceType,
           packId: manifest.sticker.packId, stickerId: manifest.sticker.stickerId,
@@ -2413,6 +2413,11 @@ export class QQKernelBridge {
         } })
       } else if (manifest.sticker?.kind === 'market') {
         this.rememberSticker(stickerFromReference(manifest.sticker))
+        expectedSticker = {
+          kind: 'market',
+          packageId: Number(manifest.sticker.packageId),
+          emojiId: manifest.sticker.stickerId,
+        }
         protocolParts.push({ kind: 'market-face', face: {
           name: manifest.sticker.name, emojiId: manifest.sticker.stickerId,
           packageId: Number(manifest.sticker.packageId), key: manifest.sticker.key,
@@ -2455,6 +2460,11 @@ export class QQKernelBridge {
           },
           createReadStream(stickerPath),
         )
+        expectedSticker = {
+          kind: 'favorite',
+          md5: normalizeNativeHash(md5),
+          fileUuid: uploaded.fileUuid || undefined,
+        }
         protocolParts.push({ kind: 'image', upload: uploaded })
       }
       if (content.media.length) {
@@ -2481,7 +2491,9 @@ export class QQKernelBridge {
             }
             const duration = await encodePtt(inputPath, silkPath)
             if (!Number.isFinite(duration) || duration < 0) throw new Error('voice duration is invalid')
-            voicePtt = { filePath: silkPath, duration }
+            const md5 = await hashFile(silkPath, 'md5')
+            voicePtt = { filePath: silkPath, duration, md5 }
+            if (index === 0) firstMediaMd5 = normalizeNativeHash(md5)
             sentMediaPaths.push(silkPath)
             continue
           }
@@ -2495,6 +2507,10 @@ export class QQKernelBridge {
             if (prepared.kind === 'image') {
               const msgInfo = Buffer.from(prepared.msgInfo, 'base64url')
               if (!prepared.fileUuid || !msgInfo.length) throw new Error(`uploaded image ${index} metadata is incomplete`)
+              if (index === 0) {
+                firstMediaFileUuid = prepared.fileUuid
+                firstMediaMd5 = normalizeNativeHash(md5)
+              }
               mediaElement.push({ kind: 'image', upload: {
                 fileUuid: prepared.fileUuid, ipv4s: [], msgInfo, msgInfoBodies: [],
                 ...(prepared.compatQMsg ? { compatQMsg: Buffer.from(prepared.compatQMsg, 'base64url') } : {}),
@@ -2504,6 +2520,10 @@ export class QQKernelBridge {
             if (prepared.kind === 'video') {
               const msgInfo = Buffer.from(prepared.msgInfo, 'base64url')
               if (!prepared.fileUuid || !msgInfo.length) throw new Error(`uploaded video ${index} metadata is incomplete`)
+              if (index === 0) {
+                firstMediaFileUuid = prepared.fileUuid
+                firstMediaMd5 = normalizeNativeHash(md5)
+              }
               mediaElement.push({ kind: 'video', upload: {
                 fileUuid: prepared.fileUuid,
                 thumbnailFileUuid: '',
@@ -2526,6 +2546,10 @@ export class QQKernelBridge {
             await this.packetClientForSession().completeFileUpload(
               conversation.chatType as 1 | 2, conversation.peerUid, this.requireConfig().selfUid, uploaded,
             )
+            if (index === 0) {
+              firstMediaFileUuid = uploaded.fileUuid
+              firstMediaMd5 = normalizeNativeHash(md5)
+            }
             mediaElement.push({
               kind: 'file', upload: uploaded,
               spec: { name: spec.name, size, md5, sha1, file10MMd5: spec.file10MMd5 },
@@ -2582,6 +2606,10 @@ export class QQKernelBridge {
               },
               uploadBody,
             )
+            if (index === 0) {
+              firstMediaFileUuid = uploaded.fileUuid || undefined
+              firstMediaMd5 = normalizeNativeHash(md5)
+            }
             sentMediaPaths.push(path)
             mediaElement.push({ kind: 'image', upload: uploaded })
             continue
@@ -2597,6 +2625,10 @@ export class QQKernelBridge {
               },
               uploadBody,
             )
+            if (index === 0) {
+              firstMediaFileUuid = uploaded.fileUuid || undefined
+              firstMediaMd5 = normalizeNativeHash(md5)
+            }
             sentMediaPaths.push(path)
             mediaElement.push({ kind: 'video', upload: uploaded })
             continue
@@ -2611,6 +2643,10 @@ export class QQKernelBridge {
             { name: spec.name, size, md5, sha1, file10MMd5 },
             uploadBody,
           )
+          if (index === 0) {
+            firstMediaFileUuid = uploaded.fileUuid || undefined
+            firstMediaMd5 = normalizeNativeHash(md5)
+          }
           sentMediaPaths.push(path)
           mediaElement.push({
             kind: 'file', upload: uploaded,
@@ -2637,75 +2673,85 @@ export class QQKernelBridge {
       const groupFilePart = conversation.chatType === CHAT_GROUP
         ? protocolParts.find((part) => part.kind === 'file')
         : undefined
-      this.pendingUnassigned.push({
+      const expected: PendingSendExpectation = {
+        expectedText: text,
+        expectedMediaName: content.media[0]?.kind === 'voice' ? undefined : content.media[0]?.name,
+        expectedMediaKind: manifest.sticker ? 'sticker' : content.media[0]?.kind,
+        // 群文件重名时 QQ 会把落地的名字改成 `名字.1`，回包再按名字就永远对不上；
+        // 用上传得到的文件 UUID / MD5 / 表情身份指认本次发送。
+        expectedFileUuid: groupFilePart?.upload.fileUuid ?? firstMediaFileUuid,
+        expectedMediaMd5: firstMediaMd5,
+        expectedSticker,
+      }
+      const pendingEntry: typeof this.pendingUnassigned[number] = {
         conversationId: conversation.id,
         pending,
         accepted,
         minimumStatus,
         startedAt,
-        expectedText: text,
-        expectedMediaName: content.media[0]?.kind === 'voice' ? undefined : content.media[0]?.name,
-        expectedMediaKind: manifest.sticker ? 'sticker' : content.media[0]?.kind,
-        // 群文件重名时 QQ 会把落地的名字改成 `名字.1`，回包再按名字就永远对不上；
-        // 发布用的是文件 UUID，回包消息里也带同一个 UUID，用它指认这条发送。
-        expectedFileUuid: groupFilePart?.upload.fileUuid,
+        ...expected,
         originRequestId: manifest.originRequestId,
-      })
+      }
       const protocolName = voicePtt
         ? 'KernelMsgService.sendMsg'
         : groupFilePart
           ? 'OidbSvcTrpcTcp.0x6d9_4'
           : 'MessageSvc.PbSendMsg'
-      const sendRequest = voicePtt
-        ? this.sendNativeVoice(conversation, voicePtt, manifest.replyToId)
-        : groupFilePart
-          ? this.packetClientForSession().publishGroupFile(peerUin, groupFilePart.upload.fileUuid)
-        : this.packetClientForSession().sendDirectMessage(
-          conversation.chatType as 1 | 2,
-          conversation.peerUid,
-          peerUin,
-          protocolParts,
-          this.requireConfig().selfUid,
-        )
-      log('info', `protocol API start name=${protocolName} conversation=${conversation.id} parts=${protocolParts.length} minimumStatus=${minimumStatus}`)
-      const sendResponse = await Promise.race([
-        sendRequest,
-        pending.promise.then(() => undefined),
-      ])
-      if (!sendResponse) {
-        log('info', `protocol API callback arrived before response name=${protocolName} conversation=${conversation.id}`)
-      }
-      log('info', `protocol API accepted name=${protocolName} conversation=${conversation.id} message=${id}`)
       const pollController = new AbortController()
-      const confirmationPoll = this.pollSentMessage(
-        conversation,
-        {
-          expectedText: text,
-          expectedMediaKind: manifest.sticker ? 'sticker' : content.media[0]?.kind,
-          expectedMediaName: content.media[0]?.kind === 'voice' ? undefined : content.media[0]?.name,
-          expectedFileUuid: groupFilePart?.upload.fileUuid,
-        },
-        startedAt,
-        minimumStatus,
-        pollController.signal,
-        !voicePtt && sendResponse && 'sequence' in sendResponse
+      this.pendingUnassigned.push(pendingEntry)
+      let record: MsgRecord
+      try {
+        const sendRequest = voicePtt
+          ? this.sendNativeVoice(conversation, voicePtt, manifest.replyToId)
+          : groupFilePart
+            ? this.packetClientForSession().publishGroupFile(peerUin, groupFilePart.upload.fileUuid)
+          : this.packetClientForSession().sendDirectMessage(
+            conversation.chatType as 1 | 2,
+            conversation.peerUid,
+            peerUin,
+            protocolParts,
+            this.requireConfig().selfUid,
+          )
+        log('info', `protocol API start name=${protocolName} conversation=${conversation.id} parts=${protocolParts.length} minimumStatus=${minimumStatus}`)
+        const sendResponse = await Promise.race([
+          sendRequest,
+          pending.promise.then(() => undefined),
+        ])
+        if (!sendResponse) {
+          log('info', `protocol API callback arrived before response name=${protocolName} conversation=${conversation.id}`)
+        }
+        log('info', `protocol API accepted name=${protocolName} conversation=${conversation.id} message=${id}`)
+        const expectedSequence = !voicePtt && sendResponse && 'sequence' in sendResponse
           ? String(conversation.chatType === CHAT_C2C
               ? sendResponse.clientSequence || sendResponse.sequence
               : sendResponse.sequence || sendResponse.clientSequence)
-          : undefined,
-      )
-      const record = await withTimeout(Promise.race([
-        pending.promise,
-        confirmationPoll,
-      ]), this.sendTimeoutMs, `QQ did not confirm message ${id}`)
-        .finally(() => {
-          pollController.abort()
-          this.pendingMessages.delete(id)
-          this.pendingAcceptances.delete(id)
-          this.pendingMinimumStatuses.delete(id)
-          removePending(this.pendingUnassigned, pending)
+          : undefined
+        if (expectedSequence && expectedSequence !== '0') {
+          pendingEntry.expectedSequence = expectedSequence
+        }
+        const confirmationPoll = this.pollSentMessage(
+          conversation,
+          expected,
+          startedAt,
+          minimumStatus,
+          pollController.signal,
+          expectedSequence,
+        ).then((found) => {
+          this.rememberMessageOrigin(found.msgId, manifest.originRequestId)
+          return found
         })
-      this.rememberMessageOrigin(record.msgId, manifest.originRequestId)
+        record = await withTimeout(Promise.race([
+          pending.promise,
+          confirmationPoll,
+        ]), this.sendTimeoutMs, `QQ did not confirm message ${id}`)
+        this.rememberMessageOrigin(record.msgId, manifest.originRequestId)
+      } finally {
+        pollController.abort()
+        this.pendingMessages.delete(id)
+        this.pendingAcceptances.delete(id)
+        this.pendingMinimumStatuses.delete(id)
+        removePending(this.pendingUnassigned, pending)
+      }
       const message = await this.mapMessagePrepared(record)
       log('info', `protocol API confirmed name=${protocolName} conversation=${conversation.id} requestedMessage=${id} confirmedMessage=${message.id} status=${record.sendStatus}`)
       if (content.media.length) {
@@ -2988,15 +3034,18 @@ export class QQKernelBridge {
     const pending = deferred<MsgRecord>()
     const accepted = deferred<void>()
     const minimumStatus = content.media.length || manifest.sticker ? 2 : 1
+    const expected: PendingSendExpectation = {
+      expectedText: text,
+      expectedMediaName: content.media[0]?.kind === 'voice' ? undefined : content.media[0]?.name,
+      expectedMediaKind: manifest.sticker ? 'sticker' : content.media[0]?.kind,
+    }
     this.pendingUnassigned.push({
       conversationId: conversation.id,
       pending,
       accepted,
       minimumStatus,
       startedAt,
-      expectedText: text,
-      expectedMediaName: content.media[0]?.kind === 'voice' ? undefined : content.media[0]?.name,
-      expectedMediaKind: manifest.sticker ? 'sticker' : content.media[0]?.kind,
+      ...expected,
       originRequestId: manifest.originRequestId,
     })
     const pollController = new AbortController()
@@ -3012,15 +3061,14 @@ export class QQKernelBridge {
         pending.promise,
         this.pollSentMessage(
           conversation,
-          {
-            expectedText: text,
-            expectedMediaKind: manifest.sticker ? 'sticker' : content.media[0]?.kind,
-            expectedMediaName: content.media[0]?.kind === 'voice' ? undefined : content.media[0]?.name,
-          },
+          expected,
           startedAt,
           minimumStatus,
           pollController.signal,
-        ),
+        ).then((found) => {
+          this.rememberMessageOrigin(found.msgId, manifest.originRequestId)
+          return found
+        }),
       ]), this.sendTimeoutMs, 'QQ did not confirm device message')
       this.rememberMessageOrigin(record.msgId, manifest.originRequestId)
       return this.mapMessagePrepared(record)
@@ -3032,7 +3080,7 @@ export class QQKernelBridge {
 
   private async sendNativeVoice(
     conversation: QQConversation,
-    ptt: { filePath: string, duration: number },
+    ptt: { filePath: string, duration: number, md5?: string },
     replyToId?: string,
   ): Promise<void> {
     const service = this.requireMsgService()
@@ -3040,7 +3088,7 @@ export class QQKernelBridge {
     if (typeof sendMsg !== 'function') throw new Error('native QQ voice sending is unavailable (KernelMsgService.sendMsg)')
     const fileName = basename(ptt.filePath)
     const fileSize = statSync(ptt.filePath).size
-    const md5HexStr = await hashFile(ptt.filePath, 'md5')
+    const md5HexStr = ptt.md5 ?? await hashFile(ptt.filePath, 'md5')
     const getRichMediaFilePath = service.getRichMediaFilePathForGuild
     if (typeof getRichMediaFilePath !== 'function') {
       throw new Error('native QQ voice staging is unavailable (KernelMsgService.getRichMediaFilePathForGuild)')
@@ -5893,23 +5941,32 @@ export class QQKernelBridge {
       } else if (record.msgId !== '0') {
         const id = conversationId(record.chatType, record.peerUid)
         let index = this.pendingUnassigned.findIndex((item) => item.assignedMessageId === record.msgId)
-        if (index < 0) index = this.pendingUnassigned.findIndex((item) =>
+        if (index < 0 && outgoing && record.sendStatus >= 2 && record.msgSeq && record.msgSeq !== '0') {
+          index = this.pendingUnassigned.findIndex((item) =>
+            !item.assignedMessageId
+            && item.conversationId === id
+            && item.expectedSequence === record.msgSeq)
+        }
+        if (index < 0 && outgoing) index = this.pendingUnassigned.findIndex((item) =>
           !item.assignedMessageId
           && item.conversationId === id
           && Number(record.msgTime) >= item.startedAt - 2
+          && matchesPendingSequence(record, item)
           && (!item.expectedText || recordTextContent(record) === item.expectedText)
           && matchesPendingMedia(record, item))
         // 图片和表情在首次 `onAddSendMsg` 时可能尚未包含媒体元素，按会话顺序认领最早的待确认发送。
         if (index < 0 && outgoing && source === 'onAddSendMsg' && record.sendStatus >= 1) {
           index = this.pendingUnassigned.findIndex((item) =>
             !item.assignedMessageId
-            && item.conversationId === id)
+            && item.conversationId === id
+            && matchesPendingSequence(record, item))
         }
         // 发送失败回调可能不含媒体元素，同样关联到同会话最早的待确认请求以立即报错返回。
         if (index < 0 && outgoing && record.sendStatus === 0) {
           index = this.pendingUnassigned.findIndex((item) =>
             !item.assignedMessageId
-            && item.conversationId === id)
+            && item.conversationId === id
+            && matchesPendingSequence(record, item))
         }
         if (index >= 0) {
           this.pendingUnassigned[index].assignedMessageId ??= record.msgId
@@ -9256,31 +9313,61 @@ function favoritePackVersion(stickers: QQSticker[]): number {
   return hash >>> 0
 }
 
-/** 一条待确认发送的媒体期望：种类 + 发送时的名字 + （群文件）发布用的文件 UUID。 */
+type PendingStickerExpectation =
+  | { kind: 'sysface', faceId: number }
+  | { kind: 'market', packageId: number, emojiId: string }
+  | { kind: 'favorite', md5?: string, fileUuid?: string }
+
+/** 一条待确认发送的内容期望：文本、媒体种类/名字/UUID/MD5、或表情包精确身份。 */
 interface PendingSendExpectation {
   expectedText?: string
   expectedMediaKind?: 'image' | 'video' | 'file' | 'voice' | 'sticker'
   expectedMediaName?: string
   expectedFileUuid?: string
+  expectedMediaMd5?: string
+  expectedSticker?: PendingStickerExpectation
+}
+
+function matchesPendingSequence(
+  record: MsgRecord,
+  item: { expectedSequence?: string },
+): boolean {
+  if (!item.expectedSequence) return true
+  // `onAddSendMsg` 在 sendStatus=1 时可能携带上一条群消息的 msgSeq，待 sendStatus >= 2 才可信。
+  if (record.sendStatus < 2) return true
+  if (record.chatType !== CHAT_GROUP) return true
+  if (!record.msgSeq || !/^[1-9]\d*$/.test(record.msgSeq)) return true
+  return record.msgSeq === item.expectedSequence
 }
 
 function matchesPendingMedia(record: MsgRecord, expected: PendingSendExpectation): boolean {
   if (!expected.expectedMediaKind) return true
-  return record.elements.some((element) => mediaElementMatches(
-    element, expected.expectedMediaKind!, expected.expectedMediaName, expected.expectedFileUuid,
-  ))
+  return record.elements.some((element) => mediaElementMatches(element, expected))
 }
 
 function mediaElementMatches(
   element: MsgElement,
-  kind: 'image' | 'video' | 'file' | 'voice' | 'sticker',
-  name?: string,
-  fileUuid?: string,
+  expected: PendingSendExpectation,
 ): boolean {
+  const kind = expected.expectedMediaKind!
   if (!matchesElementKind(element, kind)) return false
-  // 群文件重名时 QQ 改的是落地名，UUID 才是发送时那一个文件的身份。
-  if (fileUuid && element.fileElement?.fileUuid === fileUuid) return true
-  if (name === undefined || kind === 'image') return true
+  if (kind === 'sticker' && expected.expectedSticker) {
+    return stickerElementMatches(element, expected.expectedSticker)
+  }
+  const actualMd5s = elementMediaMd5s(element, kind)
+  if (expected.expectedMediaMd5 && actualMd5s.length > 0 && !actualMd5s.includes(expected.expectedMediaMd5)) {
+    return false
+  }
+  // 群文件重名时 QQ 改的是落地名，UUID 命中可直接指认；若回包未保留上传 UUID 则继续按文件名匹配。
+  if (kind === 'file') {
+    if (expected.expectedFileUuid && element.fileElement?.fileUuid === expected.expectedFileUuid) return true
+  } else {
+    const actualFileUuid = elementFileUuid(element, kind)
+    if (expected.expectedFileUuid && actualFileUuid && actualFileUuid !== expected.expectedFileUuid) {
+      return false
+    }
+  }
+  if (expected.expectedMediaName === undefined || kind === 'image') return true
   const candidates = [
     element.fileElement?.fileName,
     element.picElement?.fileName,
@@ -9288,7 +9375,62 @@ function mediaElementMatches(
     element.pttElement?.fileName,
   ]
   return candidates.some((candidate) => typeof candidate === 'string'
-    && isSameOrRenamedFile(candidate, name))
+    && isSameOrRenamedFile(candidate, expected.expectedMediaName!))
+}
+
+function stickerElementMatches(
+  element: MsgElement,
+  expected: PendingStickerExpectation,
+): boolean {
+  if (expected.kind === 'sysface') {
+    return Boolean(element.faceElement && element.faceElement.faceIndex === expected.faceId)
+  }
+  if (expected.kind === 'market') {
+    return Boolean(
+      element.marketFaceElement
+      && element.marketFaceElement.emojiPackageId === expected.packageId
+      && element.marketFaceElement.emojiId === expected.emojiId,
+    )
+  }
+  const picture = element.picElement
+  if (!picture || !isStickerPicture(picture)) return false
+  if (expected.fileUuid && picture.fileUuid && picture.fileUuid !== expected.fileUuid) return false
+  const actualMd5s = [picture.md5HexStr, picture.originImageMd5].flatMap((value) => {
+    const normalized = normalizeNativeHash(value)
+    return normalized ? [normalized] : []
+  })
+  if (expected.md5 && actualMd5s.length > 0 && !actualMd5s.includes(expected.md5)) return false
+  return true
+}
+
+function elementFileUuid(
+  element: MsgElement,
+  kind: 'image' | 'video' | 'file' | 'voice' | 'sticker',
+): string | undefined {
+  if (kind === 'file') return element.fileElement?.fileUuid || undefined
+  if (kind === 'video') return element.videoElement?.fileUuid || undefined
+  if (kind === 'voice') return element.pttElement?.fileUuid || undefined
+  if (kind === 'image') return element.picElement?.fileUuid || undefined
+  return undefined
+}
+
+function elementMediaMd5s(
+  element: MsgElement,
+  kind: 'image' | 'video' | 'file' | 'voice' | 'sticker',
+): string[] {
+  const raw = kind === 'file'
+    ? [element.fileElement?.fileMd5]
+    : kind === 'video'
+      ? [element.videoElement?.videoMd5, element.videoElement?.originVideoMd5]
+      : kind === 'voice'
+        ? [element.pttElement?.md5HexStr]
+        : kind === 'image'
+          ? [element.picElement?.md5HexStr, element.picElement?.originImageMd5]
+          : []
+  return raw.flatMap((value) => {
+    const normalized = normalizeNativeHash(value)
+    return normalized ? [normalized] : []
+  })
 }
 
 /** QQ 群文件遇到重名会把新文件保存成 `名字.1`（继续重名仍是 `.1`）。 */
