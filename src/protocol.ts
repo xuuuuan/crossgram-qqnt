@@ -323,6 +323,11 @@ export interface QQTextPart {
         numericId?: string
       }
     | {
+        type: 'mention-all'
+        offset: number
+        length: number
+      }
+    | {
         type: 'qq-face'
         offset: number
         length: number
@@ -412,6 +417,14 @@ export interface QQVoiceTranscriptEvent {
   timestamp: number
 }
 
+export interface QQReadEvent {
+  type: 'read'
+  conversation: QQConversation
+  upToMessageId: string
+  unreadCount: number
+  timestamp: number
+}
+
 export type QQEvent =
   | QQRequestEvent
   | { type: 'message', conversation: QQConversation, message: QQMessage }
@@ -427,6 +440,7 @@ export type QQEvent =
     }
   | QQCallSignalEvent
   | QQVoiceTranscriptEvent
+  | QQReadEvent
 
 export interface QQReactionDefinition {
   key: string

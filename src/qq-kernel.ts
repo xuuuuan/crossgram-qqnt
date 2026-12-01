@@ -489,6 +489,8 @@ export class QQKernelBridge {
   private marketStickerDownloadTail = Promise.resolve()
   private unreadBatchState = ''
   private unreadBatchPromise?: Promise<void>
+  private readonly unackedIncomingMessages = new Map<string, string>()
+  private readonly localMarkReadSuppressed = new Map<string, { messageId: string, expiresAt: number }>()
   private listenerId?: string
   private buddyListenerId?: string
   private profileListenerId?: string
@@ -771,6 +773,8 @@ export class QQKernelBridge {
     this.missingStickerAssets.clear()
     this.unreadBatchState = ''
     this.unreadBatchPromise = undefined
+    this.unackedIncomingMessages.clear()
+    this.localMarkReadSuppressed.clear()
     this.messages.clear()
     this.messageOrigins.clear()
     this.reactionDefinitions = []
@@ -1587,21 +1591,48 @@ export class QQKernelBridge {
     if (!service.setSpecificMsgReadAndReport) {
       throw new Error('QQNT does not expose setSpecificMsgReadAndReport')
     }
+    // 提前登记本地已读抑制，避免 QQNT 随后回推的 recentContact(unreadCnt=0) 被误判为外部 QQ 端已读。
+    this.localMarkReadSuppressed.set(conversation.id, {
+      messageId,
+      expiresAt: Date.now() + 15_000,
+    })
     log('info', `native API start name=setSpecificMsgReadAndReport conversation=${conversation.id} message=${messageId}`)
-    const result = await withTimeout(
-      service.setSpecificMsgReadAndReport(contact(conversation), messageId),
-      5_000,
-      'QQ mark-read request timed out',
-    )
-    if (result.result === 4 && /Data Not Existed/i.test(result.errMsg)) {
-      log('info', `native API idempotent name=setSpecificMsgReadAndReport conversation=${conversation.id} message=${messageId} result=${result.result} err=${JSON.stringify(result.errMsg)}`)
-      return
+    let result: { result: number, errMsg: string }
+    try {
+      result = await withTimeout(
+        service.setSpecificMsgReadAndReport(contact(conversation), messageId),
+        5_000,
+        'QQ mark-read request timed out',
+      )
+    } catch (error) {
+      if (this.localMarkReadSuppressed.get(conversation.id)?.messageId === messageId) {
+        this.localMarkReadSuppressed.delete(conversation.id)
+      }
+      throw error
     }
-    if (result.result !== 0) {
+    const idempotentMissing = result.result === 4 && /Data Not Existed/i.test(result.errMsg)
+    if (!idempotentMissing && result.result !== 0) {
+      if (this.localMarkReadSuppressed.get(conversation.id)?.messageId === messageId) {
+        this.localMarkReadSuppressed.delete(conversation.id)
+      }
       throw new Error(`setSpecificMsgReadAndReport: ${result.errMsg} (${result.result})`)
+    }
+    this.unackedIncomingMessages.delete(conversation.id)
+    const current = this.contacts.get(conversation.id)
+    if (current && (current.unreadCount ?? 0) > 0) {
+      this.mergeConversation({
+        ...current,
+        unreadCount: 0,
+        firstUnread: undefined,
+        readInboxMaxMessage: undefined,
+      })
     }
     this.unreadBatchState = ''
     this.unreadBatchPromise = undefined
+    if (idempotentMissing) {
+      log('info', `native API idempotent name=setSpecificMsgReadAndReport conversation=${conversation.id} message=${messageId} result=${result.result} err=${JSON.stringify(result.errMsg)}`)
+      return
+    }
     log('info', `native API complete name=setSpecificMsgReadAndReport conversation=${conversation.id} message=${messageId}`)
   }
 
@@ -3194,17 +3225,19 @@ export class QQKernelBridge {
       for (const conversation of conversations) {
         const info = infos.get(`${conversation.chatType}:${conversation.peerUid}`)
         if (!info) continue
+        const previousUnread = this.contacts.get(conversation.id)?.unreadCount ?? conversation.unreadCount ?? 0
         const unreadCount = Number(info.unreadCnt) || 0
         const marker = info.firstUnreadMsgInfo
         const firstUnread = unreadCount > 0 && marker?.msgSeq && marker.msgSeq !== '0'
           ? marker
           : undefined
-        this.mergeConversation({
+        const merged = this.mergeConversation({
           ...conversation,
           unreadCount,
           firstUnread,
           readInboxMaxMessage: unreadCount > 0 ? conversation.readInboxMaxMessage : undefined,
         })
+        this.maybeEmitUpstreamRead(merged, previousUnread, unreadCount)
         if (firstUnread) found++
       }
       this.unreadBatchState = conversations.map((conversation) => {
@@ -4925,7 +4958,7 @@ export class QQKernelBridge {
             ? typeof value[0] === 'string' ? (legacyChanged ?? []) : (value as RecentContactInfo[])
             : (value.changedList ?? legacyChanged ?? [])
           log('info', `recent contact update received: version=1 changed=${changed.length}`)
-          this.consumeRecentContactList(sorted, changed)
+          this.consumeRecentContactList(sorted, changed, true)
           this.resolveRecentListUpdates()
         },
         onRecentContactListChangedVer2: (
@@ -4937,7 +4970,7 @@ export class QQKernelBridge {
           const changed = lists.flatMap((item) => item.changedList ?? [])
           log('info', `recent contact update received: version=2 lists=${lists.length} changed=${changed.length} messages=${changed.map((item) => `${item.chatType}:${item.peerUid}:${item.msgSeq ?? ''}:${item.msgId || '<none>'}`).join(',') || '<none>'}`)
           for (const list of lists) {
-            this.consumeRecentContactList(list.sortedContactList, list.changedList ?? [])
+            this.consumeRecentContactList(list.sortedContactList, list.changedList ?? [], true)
           }
           this.resolveRecentListUpdates()
         },
@@ -5583,9 +5616,13 @@ export class QQKernelBridge {
     }
   }
 
-  private consumeRecentContactList(sortedContactList: string[] | undefined, changedList: RecentContactInfo[]): void {
+  private consumeRecentContactList(
+    sortedContactList: string[] | undefined,
+    changedList: RecentContactInfo[],
+    emitRead = false,
+  ): void {
     for (const item of changedList) {
-      this.upsertRecent(item)
+      this.upsertRecent(item, emitRead)
       if (!isMessageChatType(item.chatType)) continue
       const id = conversationId(item.chatType, item.peerUid)
       if (item.contactId) this.recentContactIds.set(item.contactId, id)
@@ -6055,6 +6092,10 @@ export class QQKernelBridge {
         )
       }
       if (!previous) {
+        if (!message.outgoing) {
+          this.unackedIncomingMessages.set(conversation.id, message.id)
+        }
+        this.localMarkReadSuppressed.delete(conversation.id)
         this.dispatch({ type: 'message', conversation, message })
         // 首次在进程内见到的 `onMsgInfoListUpdate` 可能针对重启前已落盘的消息，需同时补发 `message-reactions` 事件。
         if (source === 'onMsgInfoListUpdate' && record.emojiLikesList !== undefined) {
@@ -6357,7 +6398,7 @@ export class QQKernelBridge {
     }
   }
 
-  private upsertRecent(item: RecentContactInfo): void {
+  private upsertRecent(item: RecentContactInfo, emitRead = false): void {
     if (!isMessageChatType(item.chatType)) return
     if (item.chatType === CHAT_C2C) {
       this.rememberSeenUser({
@@ -6370,8 +6411,10 @@ export class QQKernelBridge {
     const user = item.chatType === CHAT_C2C ? this.users.get(item.peerUid) : undefined
     const group = item.chatType === CHAT_GROUP ? this.groups.get(item.peerUin || item.peerUid) : undefined
     if (item.chatType === CHAT_GROUP) this.assistantMaterializedGroups.delete(item.peerUin || item.peerUid)
-    const current = this.contacts.get(conversationId(item.chatType, item.peerUid))
     const id = conversationId(item.chatType, item.peerUid)
+    const current = this.contacts.get(id)
+    const previousUnread = current?.unreadCount ?? 0
+    const nextUnread = Number(item.unreadCnt) || 0
     if (item.msgId) {
       const candidate: MessagePosition = {
         id: item.msgId,
@@ -6393,13 +6436,49 @@ export class QQKernelBridge {
       chatType: item.chatType,
       avatarUrl: user?.avatarUrl || group?.avatarUrl || item.avatarUrl,
       groupMsgMask: item.chatType === CHAT_GROUP ? this.groupMsgMasks.get(item.peerUin || item.peerUid) : undefined,
-      unreadCount: Number(item.unreadCnt) || 0,
+      unreadCount: nextUnread,
       // `abstractContent` 仅为有损文本摘要，lastMessage 统一通过 msgId 从消息服务拉取真实记录。
       lastMessage: current?.lastMessage,
-      firstUnread: Number(item.unreadCnt) > 0 ? current?.firstUnread : undefined,
-      readInboxMaxMessage: Number(item.unreadCnt) > 0 ? current?.readInboxMaxMessage : undefined,
+      firstUnread: nextUnread > 0 ? current?.firstUnread : undefined,
+      readInboxMaxMessage: nextUnread > 0 ? current?.readInboxMaxMessage : undefined,
     }
-    this.mergeConversation(conversation)
+    const merged = this.mergeConversation(conversation)
+    if (emitRead) {
+      this.maybeEmitUpstreamRead(merged, previousUnread, nextUnread, item.msgId || undefined)
+    }
+  }
+
+  /**
+   * QQ 侧（手机 QQ / 桌面 QQ 等）将未读数归零时推送 `read` 事件。
+   * 由本进程 `markRead()` 主动触发的回显会在短期内抑制，避免把客户端普通 `readHistory` 误判成外部已读。
+   */
+  private maybeEmitUpstreamRead(
+    conversation: QQConversation,
+    previousUnread: number,
+    nextUnread: number,
+    hintedMessageId?: string,
+  ): void {
+    if (nextUnread > 0) return
+    const unackedId = this.unackedIncomingMessages.get(conversation.id)
+    this.unackedIncomingMessages.delete(conversation.id)
+    const suppressed = this.localMarkReadSuppressed.get(conversation.id)
+    if (suppressed && suppressed.expiresAt <= Date.now()) {
+      this.localMarkReadSuppressed.delete(conversation.id)
+    }
+    if (this.localMarkReadSuppressed.has(conversation.id)) return
+    if (previousUnread <= 0 && !unackedId) return
+    const upToMessageId = hintedMessageId
+      || conversation.lastMessage?.id
+      || this.recentTopMessages.get(conversation.id)?.id
+      || unackedId
+    if (!upToMessageId) return
+    this.dispatch({
+      type: 'read',
+      conversation,
+      upToMessageId,
+      unreadCount: 0,
+      timestamp: Math.floor(Date.now() / 1000),
+    })
   }
 
   private upsertBuddy(buddy: ProfileSimpleInfo): void {
@@ -6755,10 +6834,12 @@ export class QQKernelBridge {
         const mentionedId = text.atNtUid || text.atUid
         parts.push({
           type: 'text', text: text.content,
-          entities: text.atType === 2 && mentionedId ? [{
-            type: 'mention', offset: 0, length: text.content.length,
-            userId: mentionedId, numericId: text.atUid || undefined,
-          }] : undefined,
+          entities: text.atType === 1
+            ? [{ type: 'mention-all', offset: 0, length: text.content.length }]
+            : text.atType === 2 && mentionedId ? [{
+              type: 'mention', offset: 0, length: text.content.length,
+              userId: mentionedId, numericId: text.atUid || undefined,
+            }] : undefined,
         })
       } else if (element.elementType === ELEMENT_FACE && element.faceElement) {
         const text = element.faceElement.faceType === 5
@@ -11090,6 +11171,9 @@ function eventSummary(event: QQEvent): string {
   }
   if (event.type === 'voice-transcript') {
     return `type=voice-transcript conversation=${event.conversation.id} message=${event.messageId} text=${JSON.stringify(truncateLogText(event.transcript))}`
+  }
+  if (event.type === 'read') {
+    return `type=read conversation=${event.conversation.id} upTo=${event.upToMessageId} unread=${event.unreadCount}`
   }
   return `type=message-reactions conversation=${event.conversation.id} title=${JSON.stringify(event.conversation.title)} avatar=${event.conversation.avatar?.id ?? '<none>'} message=${event.target.messageId} reactions=${event.context.reactions.length}`
 }

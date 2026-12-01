@@ -8677,6 +8677,152 @@ it('drops zero-peer sidecars while preserving the paired group service message',
       bridge.detach()
     }
   })
+
+  it('emits upstream read events when QQ clears unread counts while suppressing local markRead echoes', async () => {
+    const f = fixture()
+    let recentHandlers: Record<string, (...args: unknown[]) => unknown> = {}
+    class MockRecentListener {
+      handlers: typeof recentHandlers
+      constructor(handlers: typeof recentHandlers) { this.handlers = handlers }
+    }
+    ;(f.kernel as Record<string, unknown>).NodeIKernelRecentContactListener = MockRecentListener
+    ;(f.recent as Record<string, unknown>).addKernelRecentContactListener = vi.fn(
+      (listener: { handlers?: typeof recentHandlers }) => {
+        recentHandlers = listener.handlers ?? listener as unknown as typeof recentHandlers
+        return 'recent-listener'
+      },
+    )
+    const bridge = new QQKernelBridge()
+    const events: QQEvent[] = []
+    const iterator = bridge.subscribe()[Symbol.asyncIterator]()
+    const draining = (async () => {
+      for (let i = 0; i < 5; i++) {
+        const next = await iterator.next()
+        if (next.done) break
+        events.push(next.value)
+      }
+    })()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+
+    // 1) 收到一条外部消息，然后外部 QQ 端将其未读数归零 -> 应推送 read 事件。
+    f.emitReceived([{
+      ...f.message,
+      msgId: 'm-ext-1',
+      msgSeq: '101',
+      sendType: 0,
+      senderUid: 'uid-1715311957',
+      senderUin: '1715311957',
+      peerUid: 'uid-1715311957',
+      peerUin: '1715311957',
+      elements: [{ elementType: 1, elementId: 'e1', textElement: { content: 'hi', atType: 0, atUid: '', atTinyId: '', atNtUid: '' } }],
+    }])
+    await vi.waitFor(() => expect(events.some((event) => event.type === 'message' && event.message.id === 'm-ext-1')).toBe(true))
+    recentHandlers.onRecentContactListChanged?.({
+      changedList: [{
+        chatType: 1, peerUid: 'uid-1715311957', peerUin: '1715311957', peerName: 'xuuuuan',
+        msgId: 'm-ext-1', msgSeq: '101', msgTime: '1700000001', unreadCnt: '0',
+      }],
+    })
+    await vi.waitFor(() => expect(events.some((event) => event.type === 'read' && event.upToMessageId === 'm-ext-1')).toBe(true))
+
+    // 2) 收到第二条消息，由 Crossgram 调 markRead() -> QQNT 随后回推 unreadCnt=0 应被抑制，不重复冒充外部已读。
+    f.emitReceived([{
+      ...f.message,
+      msgId: 'm-local-2',
+      msgSeq: '102',
+      sendType: 0,
+      senderUid: 'uid-1715311957',
+      senderUin: '1715311957',
+      peerUid: 'uid-1715311957',
+      peerUin: '1715311957',
+      elements: [{ elementType: 1, elementId: 'e2', textElement: { content: 'hi2', atType: 0, atUid: '', atTinyId: '', atNtUid: '' } }],
+    }])
+    await vi.waitFor(() => expect(events.some((event) => event.type === 'message' && event.message.id === 'm-local-2')).toBe(true))
+    await bridge.markRead({
+      id: 'uid-1715311957', kind: 'direct', title: 'xuuuuan',
+      peerUid: 'uid-1715311957', peerUin: '1715311957', chatType: 1,
+    }, 'm-local-2')
+    recentHandlers.onRecentContactListChanged?.({
+      changedList: [{
+        chatType: 1, peerUid: 'uid-1715311957', peerUin: '1715311957', peerName: 'xuuuuan',
+        msgId: 'm-local-2', msgSeq: '102', msgTime: '1700000002', unreadCnt: '0',
+      }],
+    })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    expect(events.filter((event) => event.type === 'read')).toHaveLength(1)
+
+    // 3) 再来第三条消息后应解除抑制，外部 QQ 读完立即推送新的 read 事件。
+    f.emitReceived([{
+      ...f.message,
+      msgId: 'm-ext-3',
+      msgSeq: '103',
+      sendType: 0,
+      senderUid: 'uid-1715311957',
+      senderUin: '1715311957',
+      peerUid: 'uid-1715311957',
+      peerUin: '1715311957',
+      elements: [{ elementType: 1, elementId: 'e3', textElement: { content: 'hi3', atType: 0, atUid: '', atTinyId: '', atNtUid: '' } }],
+    }])
+    await vi.waitFor(() => expect(events.some((event) => event.type === 'message' && event.message.id === 'm-ext-3')).toBe(true))
+    recentHandlers.onRecentContactListChangedVer2?.({
+      changedRecentContactLists: [{
+        changedList: [{
+          chatType: 1, peerUid: 'uid-1715311957', peerUin: '1715311957', peerName: 'xuuuuan',
+          msgId: 'm-ext-3', msgSeq: '103', msgTime: '1700000003', unreadCnt: '0',
+        }],
+      }],
+    })
+    await vi.waitFor(() => expect(events.filter((event) => event.type === 'read')).toHaveLength(2))
+    expect(events.filter((event) => event.type === 'read')[1]).toMatchObject({
+      type: 'read',
+      conversation: { id: 'uid-1715311957', unreadCount: 0 },
+      upToMessageId: 'm-ext-3',
+      unreadCount: 0,
+    })
+    bridge.detach()
+    await draining.catch(() => {})
+  })
+
+  it('maps QQ @all text elements (atType=1) to mention-all entities', async () => {
+    const f = fixture()
+    const bridge = new QQKernelBridge()
+    const received: QQEvent[] = []
+    const iterator = bridge.subscribe()[Symbol.asyncIterator]()
+    const draining = (async () => {
+      const next = await iterator.next()
+      if (!next.done) received.push(next.value)
+    })()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+
+    f.emitReceived([{
+      ...f.message,
+      msgId: 'm-at-all',
+      msgSeq: '201',
+      chatType: 2,
+      sendType: 0,
+      senderUid: 'alice',
+      senderUin: '20001',
+      peerUid: '1002974327',
+      peerUin: '1002974327',
+      peerName: 'Test Group',
+      elements: [
+        { elementType: 1, elementId: 'e1', textElement: { content: '@全体成员', atType: 1, atUid: '0', atTinyId: '', atNtUid: '' } },
+        { elementType: 1, elementId: 'e2', textElement: { content: ' 开会了', atType: 0, atUid: '', atTinyId: '', atNtUid: '' } },
+      ],
+    }])
+    await draining
+    expect(received[0]).toMatchObject({
+      type: 'message',
+      message: {
+        id: 'm-at-all',
+        parts: [
+          { type: 'text', text: '@全体成员', entities: [{ type: 'mention-all', offset: 0, length: 5 }] },
+          { type: 'text', text: ' 开会了' },
+        ],
+      },
+    })
+    bridge.detach()
+  })
 })
 
 describe('QQBridgeServer', () => {
