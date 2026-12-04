@@ -168,6 +168,14 @@ function testProtocolElements(part: DirectMessagePart): MsgElement[] {
   }]
 }
 
+/** `multiForwardMsgWithComment` 收到的条目，按桥给 QQ 的顺序。 */
+function mergedForwardEntries(f: ReturnType<typeof fixture>): Array<{ msgId: string, senderShowName?: string }> {
+  const calls = (f.msg.multiForwardMsgWithComment as unknown as {
+    mock: { calls: Array<[Array<{ msgId: string, senderShowName?: string }>]> }
+  }).mock.calls
+  return calls[0]?.[0] ?? []
+}
+
 function fixture() {
   let msgHandlers: Record<string, (...args: unknown[]) => unknown> = {}
   let buddyHandlers: Record<string, (...args: unknown[]) => unknown> = {}
@@ -3767,6 +3775,109 @@ it('drops zero-peer sidecars while preserving the paired group service message',
     })).resolves.toMatchObject([{ id: 'nested-1' }])
     expect(f.msg.getMultiMsg).toHaveBeenNthCalledWith(2, expect.anything(), 'merged-1', 'nested-1')
     expect(f.msg.getMultiMsg).toHaveBeenNthCalledWith(3, expect.anything(), 'nested-1', 'nested-1')
+  })
+
+  it('orders merged-forward entries by native sequence instead of the caller id order', async () => {
+    const f = fixture()
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+    await bridge.getDialogs()
+    const conversation = bridge.getConversation('uid-1715311957')
+    const now = Math.floor(Date.now() / 1000)
+    const card = {
+      ...f.message, msgId: 'merged-order', msgTime: String(now), msgSeq: '463100',
+      msgType: 11, subMsgType: 7, sendStatus: 2,
+      elements: [{
+        elementType: 10, elementId: 'merged-order-element',
+        arkElement: { bytesData: JSON.stringify({
+          app: 'com.tencent.multimsg', prompt: '群聊的聊天记录',
+          meta: { detail: { news: [{ text: 'Alice: one' }] } },
+        }) },
+      }],
+    }
+    const placeholder = {
+      ...card, msgType: 2, subMsgType: 0, sendStatus: 1,
+      elements: [{ elementType: 1, elementId: 'merged-order-placeholder', textElement: { content: '[聊天记录]' } }],
+    }
+    const accepted = { ...placeholder, sendStatus: 2 }
+    f.msg.getLatestDbMsgs
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [f.message] })
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [placeholder, f.message] })
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [accepted, f.message] })
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [card, f.message] })
+    f.msg.getMsgsByMsgId.mockResolvedValueOnce({
+      result: 0, errMsg: '', msgList: [
+        { ...f.message, msgId: 'm3', msgSeq: '300', sendNickName: 'Carol' },
+        { ...f.message, msgId: 'm1', msgSeq: '100', sendNickName: 'Alice' },
+        { ...f.message, msgId: 'm2', msgSeq: '200', sendNickName: 'Bob' },
+      ],
+    })
+    f.msg.multiForwardMsgWithComment.mockImplementationOnce(async () => {
+      f.emitSent(placeholder)
+      queueMicrotask(() => f.emitMessages([card]))
+      return { result: 0, errMsg: '' }
+    })
+
+    // 客户端看到的顺序是 m3 / m1 / m2，QQ 的发送顺序是 m1 / m2 / m3。
+    await expect(bridge.forwardMessages(conversation, ['m3', 'm1', 'm2'], conversation, true))
+      .resolves.toMatchObject([{ id: 'merged-order' }])
+
+    expect(mergedForwardEntries(f)).toMatchObject([
+      { msgId: 'm1', senderShowName: 'Alice' },
+      { msgId: 'm2', senderShowName: 'Bob' },
+      { msgId: 'm3', senderShowName: 'Carol' },
+    ])
+  })
+
+  it('keeps an entry without a native sequence at its caller position', async () => {
+    const f = fixture()
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+    await bridge.getDialogs()
+    const conversation = bridge.getConversation('uid-1715311957')
+    const now = Math.floor(Date.now() / 1000)
+    const card = {
+      ...f.message, msgId: 'merged-missing', msgTime: String(now), msgSeq: '463101',
+      msgType: 11, subMsgType: 7, sendStatus: 2,
+      elements: [{
+        elementType: 10, elementId: 'merged-missing-element',
+        arkElement: { bytesData: JSON.stringify({
+          app: 'com.tencent.multimsg', prompt: '群聊的聊天记录',
+          meta: { detail: { news: [{ text: 'Alice: one' }] } },
+        }) },
+      }],
+    }
+    const placeholder = {
+      ...card, msgType: 2, subMsgType: 0, sendStatus: 1,
+      elements: [{ elementType: 1, elementId: 'merged-missing-placeholder', textElement: { content: '[聊天记录]' } }],
+    }
+    const accepted = { ...placeholder, sendStatus: 2 }
+    f.msg.getLatestDbMsgs
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [f.message] })
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [placeholder, f.message] })
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [accepted, f.message] })
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [card, f.message] })
+    f.msg.getMsgsByMsgId.mockResolvedValueOnce({
+      result: 0, errMsg: '', msgList: [
+        { ...f.message, msgId: 'm3', msgSeq: '300', sendNickName: 'Carol' },
+        { ...f.message, msgId: 'm1', msgSeq: '100', sendNickName: 'Alice' },
+      ],
+    })
+    f.msg.multiForwardMsgWithComment.mockImplementationOnce(async () => {
+      f.emitSent(placeholder)
+      queueMicrotask(() => f.emitMessages([card]))
+      return { result: 0, errMsg: '' }
+    })
+
+    // 拿不到 msgSeq 的条目留在调用方给的位置，其余条目按 seq 填前面那些槽。
+    await expect(bridge.forwardMessages(conversation, ['m3', 'gone', 'm1'], conversation, true))
+      .resolves.toMatchObject([{ id: 'merged-missing' }])
+
+    expect(mergedForwardEntries(f)).toMatchObject([
+      { msgId: 'm1' },
+      { msgId: 'gone' },
+      { msgId: 'm3' },
+    ])
   })
 
   it('prefers detailed XML merged-forward summaries over the generic message count', async () => {

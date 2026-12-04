@@ -3347,7 +3347,7 @@ export class QQKernelBridge {
         const records = await service.getMsgsByMsgId(contact(source), ids)
         if (records.result !== 0) throw new Error(`getMsgsByMsgId: ${records.errMsg} (${records.result})`)
         const byId = new Map(records.msgList.map((record) => [record.msgId, record]))
-        const messages = ids.map((msgId) => {
+        const messages = orderMergedForwardIds(ids, byId).map((msgId) => {
           const record = byId.get(msgId)
           return {
             msgId,
@@ -10427,6 +10427,38 @@ function recordTextContent(record: MsgRecord): string {
 function isRecalledRecord(record: MsgRecord): boolean {
   return ( record.elements?.some((element) => element.grayTipElement?.revokeElement) ?? false
   )
+}
+
+/** `msgSeq` 是 QQ 的发送顺序，只有整数才能当排序键。 */
+function messageSequenceOrder(value: string | undefined): bigint | undefined {
+  return value && /^\d+$/.test(value) ? BigInt(value) : undefined
+}
+
+/**
+ * 把合并转发的条目按 QQ 发送顺序排好。
+ *
+ * QQ 的聊天记录是发送顺序，而调用方给的 id 顺序来自客户端看到的顺序——客户端
+ * 可能因为并发发送、本地状态把它弄乱。拿不到 `msgSeq` 的条目留在原位，其余条目
+ * 按 seq 升序填回这些位置。
+ */
+function orderMergedForwardIds(
+  ids: readonly string[],
+  byId: ReadonlyMap<string, MsgRecord>,
+): string[] {
+  const entries = ids.map((msgId, index) => ({
+    msgId,
+    index,
+    order: messageSequenceOrder(byId.get(msgId)?.msgSeq),
+  }))
+  const sequenced = entries
+    .filter((entry) => entry.order !== undefined)
+    .sort((left, right) => {
+      if (left.order === right.order) return left.index - right.index
+      return left.order! < right.order! ? -1 : 1
+    })
+  if (sequenced.length < 2) return [...ids]
+  let cursor = 0
+  return entries.map((entry) => entry.order === undefined ? entry.msgId : sequenced[cursor++]!.msgId)
 }
 
 function hasUsableMessagePeer(record: MsgRecord): boolean {
