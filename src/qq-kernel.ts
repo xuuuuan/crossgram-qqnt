@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { closeSync, createReadStream, createWriteStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { copyFile, mkdir, mkdtemp, open as openFile, readFile, readdir, rename, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path'
@@ -16,11 +16,11 @@ import { log, logPath } from './log.js'
 import { resolveMultiForwardParticipants } from './multi-forward-participants.js'
 import { decodeGroupReactionPush, type QQGroupReactionPush } from './reaction-push.js'
 import type { PCMMediaLease } from './media-gateway.js'
-import { QQPacketClient, type DirectHighwayUpload, type QQPacketClientOptions } from './packet-client.js'
+import { lazyUploadSource, QQPacketClient, type DirectHighwayUpload, type QQPacketClientOptions } from './packet-client.js'
 import type { NativeSysFace } from './packet-addon.js'
 import {
-  FLASH_TRANSFER_BLOCK_SIZE, flashTransferFormatCode, HIGHWAY_BLOCK_SIZE, type DirectMessagePart,
-  type FlashTransferFileSpec, replySnapshotElements,
+  FLASH_TRANSFER_BLOCK_SIZE, flashTransferFormatCode, HIGHWAY_BLOCK_SIZE, type DirectImageSpec, type DirectMessagePart,
+  type FlashTransferFileSpec, type PreparedImageUpload, replySnapshotElements,
   VIDEO_THUMBNAIL_BYTES,
 } from './upload-protocol.js'
 import { decodePttTo, encodePtt, MAX_VOICE_INPUT_BYTES, transcodePttFallbackTo } from './silk-audio.js'
@@ -146,6 +146,19 @@ type FavoriteStickerMetadata = {
   mimeType?: StickerImageMimeType
   size?: number
 }
+type FavoriteStickerDigest = {
+  size: number
+  md5: string
+  sha1: string
+  width?: number
+  height?: number
+  mimeType?: StickerImageMimeType
+}
+const FAVORITE_STICKER_DIGEST_CACHE_LIMIT = 4_096
+const FAVORITE_STICKER_FILE_CACHE_MAX_BYTES = 64 * 1024 * 1024
+const FAVORITE_STICKER_FILE_CACHE_MAX_FILES = 256
+const FAVORITE_STICKER_FILE_CACHE_MAX_SINGLE_BYTES = 16 * 1024 * 1024
+const MSG_INFO_DUPLICATE_LOG_INTERVAL_MS = 60_000
 const FAVORITE_STICKER_PACK_TITLE = 'QQ 收藏表情'
 const FAVORITE_STICKER_VERSION = 2
 const STICKER_METADATA_PROBE_BYTES = 256 * 1024
@@ -177,6 +190,9 @@ export interface QQKernelOptions {
   deleteDedupTtlMs?: number
   stickerMissingCacheTtlMs?: number
   marketStickerMimeCacheDir?: string | false
+  favoriteStickerDigestCacheDir?: string | false
+  favoriteStickerFileCacheDir?: string | false
+  favoriteStickerFileCacheMaxBytes?: number
   voiceInputLimitBytes?: number
   reactionNativeStepTimeoutMs?: number
   reactionCatalogLoadTimeoutMs?: number
@@ -222,6 +238,13 @@ export class QQStickerAssetNotFoundError extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'QQStickerAssetNotFoundError'
+  }
+}
+
+class StaleFavoriteStickerDigestError extends Error {
+  constructor(readonly staged: { path: string, digest: FavoriteStickerDigest }) {
+    super('cached favorite sticker digest does not match remote asset')
+    this.name = 'StaleFavoriteStickerDigestError'
   }
 }
 
@@ -434,9 +457,15 @@ export class QQKernelBridge {
   private readonly stickerPackInfo = new Map<string, MarketStickerPackInfo>()
   private readonly stickers = new Map<string, QQSticker>()
   private readonly stickerMimeTypes = new Map<string, StickerImageMimeType>()
+  private readonly favoriteStickerDigests = new Map<string, FavoriteStickerDigest>()
+  private readonly favoriteStickerLocalDigests = new Map<string, FavoriteStickerDigest>()
+  private readonly favoriteStickerLocalDigestPromises = new Map<string, Promise<FavoriteStickerDigest>>()
+  private readonly favoriteStickerStagePromises = new Map<string, Promise<{ path?: string, digest: FavoriteStickerDigest }>>()
   private readonly favoriteStickerMetadata = new Map<string, FavoriteStickerMetadata>()
   private readonly favoriteStickerMetadataPromises = new Map<string, Promise<FavoriteStickerMetadata | undefined>>()
   private favoriteStickerPackPromise?: Promise<QQStickerPack>
+  private suppressedMsgInfoUpdateCount = 0
+  private suppressedMsgInfoUpdateLoggedAt = 0
   private readonly pendingMessages = new Map<string, ReturnType<typeof deferred<MsgRecord>>>()
   private readonly pendingAcceptances = new Map<string, ReturnType<typeof deferred<void>>>()
   private readonly pendingMinimumStatuses = new Map<string, number>()
@@ -512,6 +541,9 @@ export class QQKernelBridge {
   private readonly deleteDedupTtlMs: number
   private readonly stickerMissingCacheTtlMs: number
   private readonly marketStickerMimeCacheDir?: string
+  private readonly favoriteStickerDigestCacheDir?: string
+  private readonly favoriteStickerFileCacheDir?: string
+  private readonly favoriteStickerFileCacheMaxBytes: number
   private readonly voiceInputLimitBytes: number
   private readonly reactionNativeStepTimeoutMs: number
   private readonly reactionCatalogLoadTimeoutMs: number
@@ -545,6 +577,19 @@ export class QQKernelBridge {
       || (options.marketStickerMimeCacheDir === undefined && Boolean(process.env.VITEST))
       ? undefined
       : options.marketStickerMimeCacheDir ?? join(dirname(logPath), 'sticker-mime')
+    this.favoriteStickerDigestCacheDir = options.favoriteStickerDigestCacheDir === false
+      || (options.favoriteStickerDigestCacheDir === undefined && Boolean(process.env.VITEST))
+      ? undefined
+      : options.favoriteStickerDigestCacheDir ?? join(dirname(logPath), 'sticker-digest')
+    this.favoriteStickerFileCacheDir = options.favoriteStickerFileCacheDir === false
+      || (options.favoriteStickerFileCacheDir === undefined && Boolean(process.env.VITEST))
+      ? undefined
+      : options.favoriteStickerFileCacheDir ?? join(dirname(logPath), 'sticker-cache')
+    this.favoriteStickerFileCacheMaxBytes = options.favoriteStickerFileCacheMaxBytes
+      ?? FAVORITE_STICKER_FILE_CACHE_MAX_BYTES
+    if (!Number.isSafeInteger(this.favoriteStickerFileCacheMaxBytes) || this.favoriteStickerFileCacheMaxBytes <= 0) {
+      throw new Error('favorite sticker file cache size limit must be a positive integer')
+    }
     this.mediaGateway = options.mediaGateway
     this.callController = options.callController
     try {
@@ -793,14 +838,21 @@ export class QQKernelBridge {
     this.stickerPackInfo.clear()
     this.stickers.clear()
     this.stickerMimeTypes.clear()
+    this.favoriteStickerDigests.clear()
+    this.favoriteStickerLocalDigests.clear()
+    this.favoriteStickerLocalDigestPromises.clear()
+    this.favoriteStickerStagePromises.clear()
     this.favoriteStickerMetadata.clear()
     this.favoriteStickerMetadataPromises.clear()
     this.favoriteStickerPackPromise = undefined
+    this.suppressedMsgInfoUpdateCount = 0
+    this.suppressedMsgInfoUpdateLoggedAt = 0
     this.buddySnapshotLoaded = false
     this.kernel = kernel
     this.session = session
     this.config = config
     this.loadMarketStickerMimeCache()
+    this.loadFavoriteStickerDigestCache()
     mkdirSync(this.stagingPath(), { recursive: true })
     this.users.set(config.selfUid, {
       id: config.selfUid,
@@ -2165,7 +2217,10 @@ export class QQKernelBridge {
     }
   }
 
-  async openSticker(reference: QQStickerReference): Promise<{
+  async openSticker(
+    reference: QQStickerReference,
+    options: { cacheDigest?: boolean, bypassFileCache?: boolean } = {},
+  ): Promise<{
     stream: Readable
     mimeType: string
     size?: number
@@ -2207,12 +2262,22 @@ export class QQKernelBridge {
           size: statSync(reference.path).size,
         }
       }
+      const cachedPath = options.bypassFileCache ? undefined : this.findCachedFavoriteStickerFile(reference)
+      if (cachedPath) {
+        const mimeType = this.resolveFavoriteStickerMimeType(reference, cachedPath)
+        return {
+          stream: fileStream(cachedPath, false),
+          mimeType,
+          size: statSync(cachedPath).size,
+        }
+      }
       const cacheKey = favoriteStickerAssetKey(reference)
       const missingUntil = this.missingStickerAssets.get(cacheKey) ?? 0
       if (missingUntil > Date.now()) {
         throw new QQStickerAssetNotFoundError(`QQ favorite sticker asset is temporarily unavailable: ${reference.resId}`)
       }
       this.missingStickerAssets.delete(cacheKey)
+      const cacheDigest = options.cacheDigest ?? true
       if (reference.url) {
         const response = await fetch(reference.url)
         if (!response.ok || !response.body) {
@@ -2223,7 +2288,7 @@ export class QQKernelBridge {
           throw new Error(`QQ favorite sticker download failed: ${response.status}`)
         }
         return this.openFavoriteStickerResponse(reference, response,
-          numberOrUndefined(response.headers.get('content-length') ?? undefined) ?? reference.size)
+          numberOrUndefined(response.headers.get('content-length') ?? undefined) ?? reference.size, cacheDigest)
       }
       if (reference.locator) {
         const direct = await this.getDirectUrl(reference.locator)
@@ -2239,7 +2304,7 @@ export class QQKernelBridge {
           }
           throw new Error(`QQ favorite sticker download failed: ${response.status}`)
         }
-        return this.openFavoriteStickerResponse(reference, response, reference.size)
+        return this.openFavoriteStickerResponse(reference, response, reference.size, cacheDigest)
       }
       this.missingStickerAssets.set(cacheKey, Date.now() + this.stickerMissingCacheTtlMs)
       throw new QQStickerAssetNotFoundError(`QQ favorite sticker file is missing: ${reference.resId}`)
@@ -2333,9 +2398,17 @@ export class QQKernelBridge {
     const packet = this.packetClientForSession()
     const config = this.requireConfig()
     if (spec.kind === 'image') {
+      if (spec.picSubType !== undefined
+        && (!Number.isSafeInteger(spec.picSubType) || spec.picSubType < 0)) {
+        throw new Error('media upload picSubType must be a non-negative integer')
+      }
+      const picType = spec.picSubType !== undefined
+        ? imagePicTypeForMime(normalizeStickerImageMimeType(spec.mimeType), spec.name)
+        : imagePicType(spec.name)
       const plan = await packet.prepareImageUpload(conversation.chatType as 1 | 2, conversation.peerUid, {
         name: spec.name, size, md5, sha1, width: spec.width, height: spec.height,
-        picType: imagePicType(spec.name),
+        picType,
+        ...(spec.picSubType !== undefined ? { picSubType: spec.picSubType } : {}),
       })
       return {
         prepared: {
@@ -2459,45 +2532,94 @@ export class QQKernelBridge {
           width: manifest.sticker.width, height: manifest.sticker.height,
         } })
       } else if (manifest.sticker?.kind === 'favorite') {
-        let stickerPath = manifest.sticker.path && existsSync(manifest.sticker.path)
-          ? manifest.sticker.path
-          : undefined
-        if (!stickerPath) {
-          const asset = await this.openSticker(manifest.sticker)
-          const stagingRoot = this.stagingPath('image')
-          mkdirSync(stagingRoot, { recursive: true })
-          stickerPath = join(stagingRoot, `${randomUUID()}${safeExtension(manifest.sticker.name)}`)
-          cleanup.push(stickerPath)
-          await pipeline(asset.stream, createWriteStream(stickerPath, { flags: 'wx' }))
-          manifest.sticker.size = statSync(stickerPath).size
-          manifest.sticker.mimeType = normalizeStickerImageMimeType(asset.mimeType)
-            ?? this.resolveFavoriteStickerMimeType(manifest.sticker)
-          if (!manifest.sticker.width || !manifest.sticker.height) {
-            const dimensions = await imageFileDimensions(stickerPath)
-            manifest.sticker.width ??= dimensions?.width
-            manifest.sticker.height ??= dimensions?.height
+        const favoriteStartedAt = Date.now()
+        const sticker = manifest.sticker
+        const localPath = sticker.path && existsSync(sticker.path) ? sticker.path : undefined
+        const cachedFilePath = localPath ? undefined : this.findCachedFavoriteStickerFile(sticker)
+        let digest = localPath ? undefined : this.lookupFavoriteStickerDigest(sticker)
+        let stickerPath = localPath ?? cachedFilePath
+        const digestSource: 'cache' | 'local' | 'remote' = digest ? 'cache' : stickerPath ? 'local' : 'remote'
+        let stageMs = 0
+
+        if (!digest) {
+          const stageStartedAt = Date.now()
+          if (stickerPath) {
+            sticker.mimeType = this.resolveFavoriteStickerMimeType(sticker, stickerPath)
+            digest = await this.hashFavoriteLocalFile(stickerPath, sticker)
+            this.rememberFavoriteStickerDigest(sticker, digest)
+          } else {
+            const staged = await this.stageRemoteFavoriteSticker(sticker, cleanup, { requireFile: false })
+            stickerPath = staged.path
+            digest = staged.digest
           }
+          stageMs = Date.now() - stageStartedAt
         }
-        manifest.sticker.mimeType = this.resolveFavoriteStickerMimeType(manifest.sticker)
-        this.rememberSticker(stickerFromReference(manifest.sticker))
-        const size = statSync(stickerPath).size
-        const [md5, sha1] = await Promise.all([
-          hashFile(stickerPath, 'md5'), hashFile(stickerPath, 'sha1'),
-        ])
-        const uploaded = await this.packetClientForSession().uploadImage(
-          conversation.chatType as 1 | 2,
-          conversation.peerUid,
-          this.requireConfig().selfUin,
-          {
-            name: manifest.sticker.name, size, md5, sha1,
-            width: manifest.sticker.width, height: manifest.sticker.height,
-            picType: imagePicTypeForMime(manifest.sticker.mimeType, manifest.sticker.name), picSubType: 1,
-          },
-          createReadStream(stickerPath),
-        )
+
+        sticker.size = digest.size
+        sticker.md5 ??= digest.md5
+        sticker.width ??= digest.width
+        sticker.height ??= digest.height
+        sticker.mimeType = digest.mimeType ?? this.resolveFavoriteStickerMimeType(sticker, stickerPath)
+        sticker.animated = isAnimatedStickerMimeType(sticker.mimeType)
+        this.rememberSticker(stickerFromReference(sticker))
+
+        const uploadFavorite = (
+          currentDigest: FavoriteStickerDigest,
+          currentPath: string | undefined,
+        ): Promise<PreparedImageUpload> => {
+          const spec: DirectImageSpec = {
+            name: sticker.name,
+            size: currentDigest.size,
+            md5: currentDigest.md5,
+            sha1: currentDigest.sha1,
+            width: sticker.width,
+            height: sticker.height,
+            picType: imagePicTypeForMime(sticker.mimeType, sticker.name),
+            picSubType: 1,
+          }
+          // 命中秒传时 `lazyUploadSource` 不会被打开；仅在 QQ 返回 Highway 时才读本地缓存或回源下载。
+          return this.packetClientForSession().uploadImage(
+            conversation.chatType as 1 | 2,
+            conversation.peerUid,
+            this.requireConfig().selfUin,
+            spec,
+            lazyUploadSource(async () => {
+              if (currentPath && existsSync(currentPath) && statSync(currentPath).size === currentDigest.size) {
+                return createReadStream(currentPath)
+              }
+              const staged = await this.stageRemoteFavoriteSticker(sticker, cleanup, { requireFile: true })
+              if (staged.digest.md5 !== currentDigest.md5
+                || staged.digest.sha1 !== currentDigest.sha1
+                || staged.digest.size !== currentDigest.size) {
+                throw new StaleFavoriteStickerDigestError({ path: staged.path!, digest: staged.digest })
+              }
+              return createReadStream(staged.path!)
+            }),
+          )
+        }
+
+        const uploadStartedAt = Date.now()
+        let uploaded: PreparedImageUpload
+        try {
+          uploaded = await uploadFavorite(digest, stickerPath)
+        } catch (error) {
+          if (!(error instanceof StaleFavoriteStickerDigestError)) throw error
+          digest = error.staged.digest
+          stickerPath = error.staged.path
+          sticker.size = digest.size
+          sticker.md5 = digest.md5
+          sticker.width = digest.width ?? sticker.width
+          sticker.height = digest.height ?? sticker.height
+          sticker.mimeType = digest.mimeType ?? this.resolveFavoriteStickerMimeType(sticker, stickerPath)
+          sticker.animated = isAnimatedStickerMimeType(sticker.mimeType)
+          this.rememberSticker(stickerFromReference(sticker))
+          uploaded = await uploadFavorite(digest, stickerPath)
+        }
+        const uploadMs = Date.now() - uploadStartedAt
+        log('info', `favorite sticker prepared resId=${sticker.resId} digestSource=${digestSource} fileSource=${localPath ? 'native' : cachedFilePath ? 'cache' : stickerPath ? 'staged' : 'none'} size=${digest.size} stageMs=${stageMs} uploadMs=${uploadMs} totalMs=${Date.now() - favoriteStartedAt}`)
         expectedSticker = {
           kind: 'favorite',
-          md5: normalizeNativeHash(md5),
+          md5: normalizeNativeHash(digest.md5),
           fileUuid: uploaded.fileUuid || undefined,
         }
         protocolParts.push({ kind: 'image', upload: uploaded })
@@ -5950,7 +6072,11 @@ export class QQKernelBridge {
     records: MsgRecord[],
     source: 'onRecvMsg' | 'onAddSendMsg' | 'onMsgInfoListUpdate',
   ): Promise<void> {
-    log('info', `native message batch source=${source} count=${records.length}`)
+    const verboseUpdateLog = source !== 'onMsgInfoListUpdate'
+      || process.env.QQNT_BRIDGE_LOG_MSG_INFO_UPDATES === '1'
+    if (verboseUpdateLog) {
+      log('info', `native message batch source=${source} count=${records.length}`)
+    }
     await this.resolveReplyTargets(records)
     await this.resolveGrayTipUsers(records)
     await Promise.all(records.map((record) => this.enrichGroupMessageSender(record)))
@@ -5965,19 +6091,29 @@ export class QQKernelBridge {
       }
       this.rememberRecordSender(record)
       const outgoing = record.senderUid === this.config?.selfUid || SEND_FROM_SELF.has(record.sendType)
-      log('info', `native message event source=${source} id=${record.msgId} seq=${record.msgSeq ?? ''} peer=${record.peerUid} chatType=${record.chatType} outgoing=${outgoing} status=${record.sendStatus} elements=${record.elements?.length ?? 0} reactions=${record.emojiLikesList?.length ?? 0}`)
+      const eventLogLine = `native message event source=${source} id=${record.msgId} seq=${record.msgSeq ?? ''} peer=${record.peerUid} chatType=${record.chatType} outgoing=${outgoing} status=${record.sendStatus} elements=${record.elements?.length ?? 0} reactions=${record.emojiLikesList?.length ?? 0}`
+      let eventLogged = false
+      const logMessageEvent = () => {
+        if (eventLogged) return
+        eventLogged = true
+        log('info', eventLogLine)
+      }
+      if (verboseUpdateLog) logMessageEvent()
       if (isRecalledRecord(record)) {
+        logMessageEvent()
         this.onDelete(record.chatType, record.peerUid, [record.msgId])
         continue
       }
       const pending = this.pendingMessages.get(record.msgId)
       if (record.sendStatus >= 1) this.pendingAcceptances.get(record.msgId)?.resolve()
       if (pending && record.sendStatus === 0) {
+        logMessageEvent()
         this.pendingMessages.delete(record.msgId)
         pending.reject(new Error(`QQ send failed: ${record.msgId}`))
       } else if (pending
         && record.sendStatus >= (this.pendingMinimumStatuses.get(record.msgId) ?? 1)
         && record.msgId !== '0') {
+        logMessageEvent()
         this.pendingMessages.delete(record.msgId)
         pending.resolve(record)
       } else if (record.msgId !== '0') {
@@ -6011,6 +6147,7 @@ export class QQKernelBridge {
             && matchesPendingSequence(record, item))
         }
         if (index >= 0) {
+          logMessageEvent()
           this.pendingUnassigned[index].assignedMessageId ??= record.msgId
           this.rememberMessageOrigin(record.msgId, this.pendingUnassigned[index].originRequestId)
         }
@@ -6071,6 +6208,7 @@ export class QQKernelBridge {
         }
       }
       if (record.sendStatus === 0) {
+        logMessageEvent()
         if (previous) {
           this.forgetMessage(message)
           this.dispatch({
@@ -6097,6 +6235,7 @@ export class QQKernelBridge {
         )
       }
       if (!previous) {
+        logMessageEvent()
         if (!message.outgoing) {
           this.unackedIncomingMessages.set(conversation.id, message.id)
         }
@@ -6114,6 +6253,7 @@ export class QQKernelBridge {
           })
         }
       } else if (projectionChanged) {
+        logMessageEvent()
         this.dispatch({
           type: 'message-edit',
           eventId: `message-info:${message.id}:${Date.now()}:${++this.messageEditEventSequence}`,
@@ -6121,6 +6261,7 @@ export class QQKernelBridge {
           message,
         })
       } else if (reactionsChanged) {
+        logMessageEvent()
         this.dispatch({
           type: 'message-reactions',
           eventId: `reaction:${message.id}:${Date.now()}:${++this.reactionEventSequence}`,
@@ -6129,10 +6270,21 @@ export class QQKernelBridge {
           context: message.reactionContext ?? { reactions: [], maxSelected: 20 },
           timestamp: Math.floor(Date.now() / 1000),
         })
-      } else {
+      } else if (verboseUpdateLog) {
         log('info', `native message duplicate suppressed source=${source} id=${message.id} peer=${record.peerUid} status=${record.sendStatus}`)
+      } else {
+        this.suppressedMsgInfoUpdateCount++
+        const now = Date.now()
+        if (this.suppressedMsgInfoUpdateLoggedAt === 0
+          || now - this.suppressedMsgInfoUpdateLoggedAt >= MSG_INFO_DUPLICATE_LOG_INTERVAL_MS) {
+          const count = this.suppressedMsgInfoUpdateCount
+          this.suppressedMsgInfoUpdateCount = 0
+          this.suppressedMsgInfoUpdateLoggedAt = now
+          log('info', `native message duplicate suppressed source=${source} count=${count} latestId=${message.id} peer=${record.peerUid} status=${record.sendStatus}`)
+        }
       }
       if (transcript && transcript !== previousTranscript) {
+        logMessageEvent()
         this.dispatch({
           type: 'voice-transcript',
           eventId: `voice-transcript:${message.id}:${Date.now()}:${++this.voiceTranscriptEventSequence}`,
@@ -7012,10 +7164,14 @@ export class QQKernelBridge {
   }
 
   private async resolveReplyTargets(records: MsgRecord[]): Promise<void> {
+    const unresolvedReplies = records.filter((record) =>
+      isMessageChatType(record.chatType)
+      && !this.resolvedReplyTargets.has(record.msgId)
+      && Boolean(record.elements?.some((element) => element.replyElement)))
+    if (!unresolvedReplies.length) return
     const batchBySeq = replyTargetsBySequence(records)
     const cachedCandidates = new Map<string, { id: string, service: boolean }>()
-    for (const record of records) {
-      if (!isMessageChatType(record.chatType)) continue
+    for (const record of unresolvedReplies) {
       const conversation = conversationId(record.chatType, record.peerUid)
       for (const message of this.messages.get(conversation) ?? []) {
         if (!message.msgSeq) continue
@@ -7027,9 +7183,7 @@ export class QQKernelBridge {
     }
     const cachedBySeq = new Map([...cachedCandidates].map(([key, value]) => [key, value.id]))
     await Promise.all(
-      records.map(async (record) => {
-      if (!isMessageChatType(record.chatType)) return
-      if (this.resolvedReplyTargets.has(record.msgId)) return
+      unresolvedReplies.map(async (record) => {
       const reply = record.elements?.find((element) => element.replyElement)?.replyElement
       if (!reply) return
       const conversation = conversationId(record.chatType, record.peerUid)
@@ -8066,9 +8220,15 @@ export class QQKernelBridge {
 
   private resolveFavoriteStickerMimeType(
     reference: Extract<QQStickerReference, { kind: 'favorite' }>,
+    localFilePath?: string,
   ): StickerImageMimeType {
-    const sniffed = reference.path && existsSync(reference.path)
-      ? sniffStickerFileMimeType(reference.path, false, reference.animated)
+    const filePath = localFilePath && existsSync(localFilePath)
+      ? localFilePath
+      : reference.path && existsSync(reference.path)
+        ? reference.path
+        : undefined
+    const sniffed = filePath
+      ? sniffStickerFileMimeType(filePath, false, reference.animated)
       : undefined
     const mimeType = sniffed
       ?? this.stickerMimeTypes.get(favoriteStickerId(reference.resId))
@@ -8085,6 +8245,7 @@ export class QQKernelBridge {
     reference: Extract<QQStickerReference, { kind: 'favorite' }>,
     response: Response,
     size?: number,
+    cacheDigest = true,
   ): Promise<{ stream: Readable, mimeType: string, size?: number }> {
     if (!response.body) throw new Error(`QQ favorite sticker response has no body: ${reference.resId}`)
     const reader = response.body.getReader()
@@ -8109,20 +8270,445 @@ export class QQKernelBridge {
     reference.mimeType = mimeType
     reference.animated = isAnimatedStickerMimeType(mimeType)
     if (sniffed || headerMimeType) this.rememberStickerMime(favoriteStickerId(reference.resId), mimeType)
+    const shouldCacheDigest = cacheDigest && response.status !== 206
+    const needDimensions = !reference.width || !reference.height
+    const self = this
     const stream = Readable.from((async function* () {
+      const md5 = shouldCacheDigest ? createHash('md5') : undefined
+      const sha1 = shouldCacheDigest ? createHash('sha1') : undefined
+      const headerChunks: Buffer[] = []
+      let headerBytes = 0
+      let totalBytes = 0
+      const observe = (chunk: Buffer) => {
+        if (!shouldCacheDigest) return
+        md5!.update(chunk)
+        sha1!.update(chunk)
+        totalBytes += chunk.length
+        if (needDimensions && headerBytes < STICKER_METADATA_PROBE_BYTES) {
+          const take = Math.min(chunk.length, STICKER_METADATA_PROBE_BYTES - headerBytes)
+          headerChunks.push(take === chunk.length ? chunk : chunk.subarray(0, take))
+          headerBytes += take
+        }
+      }
       try {
-        for (const chunk of prefixChunks) yield chunk
-        if (responseDone) return
-        while (true) {
-          const chunk = await reader.read()
-          if (chunk.done) return
-          if (chunk.value?.length) yield Buffer.from(chunk.value)
+        for (const chunk of prefixChunks) {
+          observe(chunk)
+          yield chunk
+        }
+        if (!responseDone) {
+          while (true) {
+            const chunk = await reader.read()
+            if (chunk.done) break
+            if (chunk.value?.length) {
+              const bytes = Buffer.from(chunk.value)
+              observe(bytes)
+              yield bytes
+            }
+          }
+        }
+        if (shouldCacheDigest && totalBytes > 0 && (size === undefined || totalBytes === size)) {
+          const dimensions = needDimensions && headerBytes > 0
+            ? encodedImageDimensions(Buffer.concat(headerChunks, headerBytes))
+            : undefined
+          self.rememberFavoriteStickerDigest(reference, {
+            size: totalBytes,
+            md5: md5!.digest('hex'),
+            sha1: sha1!.digest('hex'),
+            width: reference.width ?? dimensions?.width,
+            height: reference.height ?? dimensions?.height,
+            mimeType,
+          })
         }
       } finally {
         try { await reader.cancel() } catch {}
       }
     })())
     return { stream, mimeType, size }
+  }
+
+  private async stageRemoteFavoriteSticker(
+    sticker: Extract<QQStickerReference, { kind: 'favorite' }>,
+    cleanup: string[],
+    options: { requireFile: boolean } = { requireFile: true },
+  ): Promise<{ path?: string, digest: FavoriteStickerDigest }> {
+    const stageKey = favoriteContentKey(sticker.resId, sticker.md5) ?? favoriteStickerAssetKey(sticker)
+    const inFlight = this.favoriteStickerStagePromises.get(stageKey)
+    if (inFlight) {
+      const shared = await inFlight
+      if (!options.requireFile || (shared.path && existsSync(shared.path))) {
+        return shared
+      }
+    }
+    let resolveShared!: (value: { path?: string, digest: FavoriteStickerDigest }) => void
+    let rejectShared!: (error: unknown) => void
+    const sharedPromise = new Promise<{ path?: string, digest: FavoriteStickerDigest }>((resolve, reject) => {
+      resolveShared = resolve
+      rejectShared = reject
+    })
+    // 避免主调用方出错且无等待者时出现未处理拒绝。
+    sharedPromise.catch(() => undefined)
+    this.favoriteStickerStagePromises.set(stageKey, sharedPromise)
+    try {
+      const asset = await this.openSticker(sticker, { cacheDigest: false, bypassFileCache: true })
+      const stagingRoot = this.stagingPath('image')
+      mkdirSync(stagingRoot, { recursive: true })
+      const stagedPath = join(stagingRoot, `${randomUUID()}${safeExtension(sticker.name)}`)
+      const md5 = createHash('md5')
+      const sha1 = createHash('sha1')
+      const headerChunks: Buffer[] = []
+      let headerBytes = 0
+      let size = 0
+      const hasher = new Transform({
+        transform(chunk, _encoding, callback) {
+          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+          md5.update(bytes)
+          sha1.update(bytes)
+          size += bytes.length
+          if (headerBytes < STICKER_METADATA_PROBE_BYTES) {
+            const take = Math.min(bytes.length, STICKER_METADATA_PROBE_BYTES - headerBytes)
+            headerChunks.push(take === bytes.length ? bytes : bytes.subarray(0, take))
+            headerBytes += take
+          }
+          callback(null, bytes)
+        },
+      })
+      try {
+        await pipeline(asset.stream, hasher, createWriteStream(stagedPath, { flags: 'wx' }))
+      } catch (error) {
+        await rm(stagedPath, { force: true }).catch(() => undefined)
+        throw error
+      }
+      const dimensions = headerBytes > 0
+        ? encodedImageDimensions(Buffer.concat(headerChunks, headerBytes))
+        : undefined
+      const mimeType = normalizeStickerImageMimeType(asset.mimeType)
+        ?? this.resolveFavoriteStickerMimeType(sticker, stagedPath)
+      const digest: FavoriteStickerDigest = {
+        size,
+        md5: md5.digest('hex'),
+        sha1: sha1.digest('hex'),
+        width: dimensions?.width ?? sticker.width,
+        height: dimensions?.height ?? sticker.height,
+        mimeType,
+      }
+      sticker.size = size
+      sticker.md5 ??= digest.md5
+      sticker.width ??= digest.width
+      sticker.height ??= digest.height
+      sticker.mimeType = mimeType
+      sticker.animated = isAnimatedStickerMimeType(mimeType)
+      this.rememberFavoriteStickerDigest(sticker, digest)
+      const cachedPath = await this.storeFavoriteStickerCacheFile(stagedPath, digest)
+      if (cachedPath) {
+        const result = { path: cachedPath, digest }
+        resolveShared(result)
+        return result
+      }
+      cleanup.push(stagedPath)
+      // 临时落盘文件由当前请求负责清理，仅向并发等待者共享摘要，不共享随时会被删除的临时路径。
+      resolveShared({ digest })
+      return { path: stagedPath, digest }
+    } catch (error) {
+      rejectShared(error)
+      throw error
+    } finally {
+      if (this.favoriteStickerStagePromises.get(stageKey) === sharedPromise) {
+        this.favoriteStickerStagePromises.delete(stageKey)
+      }
+    }
+  }
+
+  private async hashFavoriteLocalFile(
+    filePath: string,
+    sticker: Extract<QQStickerReference, { kind: 'favorite' }>,
+  ): Promise<FavoriteStickerDigest> {
+    const info = statSync(filePath)
+    const cacheKey = `${filePath}\u0000${info.size}\u0000${info.mtimeMs}`
+    const withStickerHints = (digest: FavoriteStickerDigest): FavoriteStickerDigest => ({
+      ...digest,
+      width: sticker.width ?? digest.width,
+      height: sticker.height ?? digest.height,
+      mimeType: sticker.mimeType ?? digest.mimeType,
+    })
+    const cached = this.favoriteStickerLocalDigests.get(cacheKey)
+    if (cached) return withStickerHints(cached)
+    let pending = this.favoriteStickerLocalDigestPromises.get(cacheKey)
+    if (!pending) {
+      const work = (async () => {
+        try {
+          const md5 = createHash('md5')
+          const sha1 = createHash('sha1')
+          const headerChunks: Buffer[] = []
+          let headerBytes = 0
+          let size = 0
+          for await (const chunk of createReadStream(filePath)) {
+            const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
+            md5.update(bytes)
+            sha1.update(bytes)
+            size += bytes.length
+            if (headerBytes < STICKER_METADATA_PROBE_BYTES) {
+              const take = Math.min(bytes.length, STICKER_METADATA_PROBE_BYTES - headerBytes)
+              headerChunks.push(take === bytes.length ? bytes : bytes.subarray(0, take))
+              headerBytes += take
+            }
+          }
+          const dimensions = headerBytes > 0
+            ? encodedImageDimensions(Buffer.concat(headerChunks, headerBytes))
+            : undefined
+          const digest: FavoriteStickerDigest = {
+            size,
+            md5: md5.digest('hex'),
+            sha1: sha1.digest('hex'),
+            width: dimensions?.width,
+            height: dimensions?.height,
+            mimeType: sticker.mimeType,
+          }
+          this.favoriteStickerLocalDigests.delete(cacheKey)
+          this.favoriteStickerLocalDigests.set(cacheKey, digest)
+          while (this.favoriteStickerLocalDigests.size > 512) {
+            this.favoriteStickerLocalDigests.delete(this.favoriteStickerLocalDigests.keys().next().value!)
+          }
+          return digest
+        } finally {
+          if (this.favoriteStickerLocalDigestPromises.get(cacheKey) === work) {
+            this.favoriteStickerLocalDigestPromises.delete(cacheKey)
+          }
+        }
+      })()
+      this.favoriteStickerLocalDigestPromises.set(cacheKey, work)
+      pending = work
+    }
+    return withStickerHints(await pending)
+  }
+
+  private lookupFavoriteStickerDigest(
+    reference: Extract<QQStickerReference, { kind: 'favorite' }>,
+  ): FavoriteStickerDigest | undefined {
+    const contentKey = favoriteContentKey(reference.resId, reference.md5)
+    if (contentKey) {
+      const byContent = this.favoriteStickerDigests.get(contentKey)
+      if (byContent) {
+        this.favoriteStickerDigests.delete(contentKey)
+        this.favoriteStickerDigests.set(contentKey, byContent)
+        return byContent
+      }
+    }
+    const assetKey = favoriteStickerAssetKey(reference)
+    const byAsset = this.favoriteStickerDigests.get(assetKey)
+    if (byAsset) {
+      this.favoriteStickerDigests.delete(assetKey)
+      this.favoriteStickerDigests.set(assetKey, byAsset)
+    }
+    return byAsset
+  }
+
+  private rememberFavoriteStickerDigest(
+    reference: Extract<QQStickerReference, { kind: 'favorite' }>,
+    digest: FavoriteStickerDigest,
+  ): void {
+    const normalized: FavoriteStickerDigest = {
+      size: digest.size,
+      md5: digest.md5.toLowerCase(),
+      sha1: digest.sha1.toLowerCase(),
+      ...(digest.width ? { width: digest.width } : {}),
+      ...(digest.height ? { height: digest.height } : {}),
+      ...(digest.mimeType ? { mimeType: digest.mimeType } : {}),
+    }
+    if (!Number.isSafeInteger(normalized.size) || normalized.size <= 0
+      || !/^[0-9a-f]{32}$/.test(normalized.md5)
+      || !/^[0-9a-f]{40}$/.test(normalized.sha1)) {
+      return
+    }
+    const keys = new Set<string>([normalized.md5])
+    const contentKey = favoriteContentKey(reference.resId, reference.md5)
+    if (contentKey) keys.add(contentKey)
+    else keys.add(favoriteStickerAssetKey(reference))
+    let changed = false
+    for (const key of keys) {
+      const existing = this.favoriteStickerDigests.get(key)
+      if (!existing
+        || existing.size !== normalized.size
+        || existing.md5 !== normalized.md5
+        || existing.sha1 !== normalized.sha1
+        || existing.width !== normalized.width
+        || existing.height !== normalized.height
+        || existing.mimeType !== normalized.mimeType) {
+        changed = true
+      }
+      this.favoriteStickerDigests.delete(key)
+      this.favoriteStickerDigests.set(key, normalized)
+    }
+    while (this.favoriteStickerDigests.size > FAVORITE_STICKER_DIGEST_CACHE_LIMIT) {
+      this.favoriteStickerDigests.delete(this.favoriteStickerDigests.keys().next().value!)
+    }
+    if (changed) this.persistFavoriteStickerDigestCache()
+  }
+
+  private loadFavoriteStickerDigestCache(): void {
+    const path = this.favoriteStickerDigestCachePath()
+    if (!path || !existsSync(path)) return
+    try {
+      const parsed = JSON.parse(readFileSync(path, 'utf8')) as {
+        version?: unknown
+        entries?: Record<string, unknown>
+      }
+      if (parsed.version !== 1 || !parsed.entries || typeof parsed.entries !== 'object') return
+      for (const [key, raw] of Object.entries(parsed.entries)) {
+        if (!key || !raw || typeof raw !== 'object') continue
+        const entry = raw as Record<string, unknown>
+        const size = typeof entry.size === 'number' ? entry.size : undefined
+        const md5 = typeof entry.md5 === 'string' ? entry.md5.toLowerCase() : undefined
+        const sha1 = typeof entry.sha1 === 'string' ? entry.sha1.toLowerCase() : undefined
+        if (!size || !Number.isSafeInteger(size) || size <= 0
+          || !md5 || !/^[0-9a-f]{32}$/.test(md5)
+          || !sha1 || !/^[0-9a-f]{40}$/.test(sha1)) {
+          continue
+        }
+        const width = typeof entry.width === 'number' && Number.isSafeInteger(entry.width) && entry.width > 0
+          ? entry.width
+          : undefined
+        const height = typeof entry.height === 'number' && Number.isSafeInteger(entry.height) && entry.height > 0
+          ? entry.height
+          : undefined
+        const mimeType = normalizeStickerImageMimeType(entry.mimeType)
+        this.favoriteStickerDigests.set(key, {
+          size,
+          md5,
+          sha1,
+          ...(width ? { width } : {}),
+          ...(height ? { height } : {}),
+          ...(mimeType ? { mimeType } : {}),
+        })
+      }
+    } catch (error) {
+      log('warn', `QQ favorite sticker digest cache load failed path=${path}`, error)
+    }
+  }
+
+  private persistFavoriteStickerDigestCache(): void {
+    const path = this.favoriteStickerDigestCachePath()
+    if (!path) return
+    const temporaryPath = `${path}.${process.pid}.${randomUUID()}.tmp`
+    try {
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(temporaryPath, `${JSON.stringify({
+        version: 1,
+        entries: Object.fromEntries(this.favoriteStickerDigests),
+      })}\n`, 'utf8')
+      renameSync(temporaryPath, path)
+    } catch (error) {
+      try { rmSync(temporaryPath, { force: true }) } catch {}
+      log('warn', `QQ favorite sticker digest cache write failed path=${path}`, error)
+    }
+  }
+
+  private favoriteStickerDigestCachePath(): string | undefined {
+    if (!this.favoriteStickerDigestCacheDir) return
+    const selfUin = this.config?.selfUin.replace(/[^0-9A-Za-z_-]/g, '')
+    return selfUin ? join(this.favoriteStickerDigestCacheDir, `${selfUin}.json`) : undefined
+  }
+
+  private favoriteStickerCacheFilePath(md5: string): string | undefined {
+    if (!this.favoriteStickerFileCacheDir) return
+    const normalized = normalizeNativeHash(md5)
+    if (!normalized || !/^[0-9a-f]{32}$/.test(normalized)) return
+    return join(this.favoriteStickerFileCacheDir, `${normalized}.cache`)
+  }
+
+  private findCachedFavoriteStickerFile(
+    reference: Extract<QQStickerReference, { kind: 'favorite' }>,
+  ): string | undefined {
+    if (!this.favoriteStickerFileCacheDir) return
+    const candidates = new Set<string>()
+    const digest = this.lookupFavoriteStickerDigest(reference)
+    if (digest?.md5) candidates.add(digest.md5)
+    const contentKey = favoriteContentKey(reference.resId, reference.md5)
+    if (contentKey) candidates.add(contentKey)
+    for (const key of candidates) {
+      const path = this.favoriteStickerCacheFilePath(key)
+      if (!path || !existsSync(path)) continue
+      try {
+        const info = statSync(path)
+        if (!info.isFile() || info.size <= 0) continue
+        const now = new Date()
+        utimesSync(path, now, now)
+        return path
+      } catch {
+        continue
+      }
+    }
+    return undefined
+  }
+
+  private async storeFavoriteStickerCacheFile(
+    stagedPath: string,
+    digest: FavoriteStickerDigest,
+  ): Promise<string | undefined> {
+    if (!this.favoriteStickerFileCacheDir
+      || digest.size <= 0
+      || digest.size > Math.min(FAVORITE_STICKER_FILE_CACHE_MAX_SINGLE_BYTES, this.favoriteStickerFileCacheMaxBytes)) {
+      return undefined
+    }
+    const targetPath = this.favoriteStickerCacheFilePath(digest.md5)
+    if (!targetPath) return undefined
+    try {
+      mkdirSync(this.favoriteStickerFileCacheDir, { recursive: true })
+      try {
+        await rename(stagedPath, targetPath)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EXDEV') throw error
+        const temporaryPath = `${targetPath}.${randomUUID()}.tmp`
+        try {
+          await copyFile(stagedPath, temporaryPath)
+          await rename(temporaryPath, targetPath)
+        } catch (copyError) {
+          await rm(temporaryPath, { force: true }).catch(() => undefined)
+          throw copyError
+        }
+        await rm(stagedPath, { force: true }).catch(() => undefined)
+      }
+      this.pruneFavoriteStickerFileCache(targetPath)
+      return targetPath
+    } catch (error) {
+      log('warn', `QQ favorite sticker cache store failed path=${targetPath}`, error)
+      return undefined
+    }
+  }
+
+  private pruneFavoriteStickerFileCache(keepPath?: string): void {
+    if (!this.favoriteStickerFileCacheDir || !existsSync(this.favoriteStickerFileCacheDir)) return
+    try {
+      const entries: Array<{ path: string, size: number, mtimeMs: number }> = []
+      let totalBytes = 0
+      for (const name of readdirSync(this.favoriteStickerFileCacheDir)) {
+        if (!name.endsWith('.cache')) continue
+        const path = join(this.favoriteStickerFileCacheDir, name)
+        try {
+          const info = statSync(path)
+          if (!info.isFile()) continue
+          entries.push({ path, size: info.size, mtimeMs: info.mtimeMs })
+          totalBytes += info.size
+        } catch {}
+      }
+      if (totalBytes <= this.favoriteStickerFileCacheMaxBytes && entries.length <= FAVORITE_STICKER_FILE_CACHE_MAX_FILES) {
+        return
+      }
+      entries.sort((left, right) => left.mtimeMs - right.mtimeMs)
+      let remainingCount = entries.length
+      for (const entry of entries) {
+        if (totalBytes <= this.favoriteStickerFileCacheMaxBytes && remainingCount <= FAVORITE_STICKER_FILE_CACHE_MAX_FILES) {
+          break
+        }
+        if (keepPath && entry.path === keepPath) continue
+        try {
+          rmSync(entry.path, { force: true })
+          totalBytes -= entry.size
+          remainingCount--
+        } catch {}
+      }
+    } catch (error) {
+      log('warn', `QQ favorite sticker cache prune failed dir=${this.favoriteStickerFileCacheDir}`, error)
+    }
   }
 
   private loadMarketStickerMimeCache(): void {
@@ -10412,6 +10998,10 @@ function makeListener(
       rawPushCount++
       if (rawPushDiagnostics && (rawPushCount <= 3 || rawPushCount % 1000 === 0)) {
         log('info', `native raw push callback count=${rawPushCount} argc=${args.length} ${summarizeCallbackArgs(args)}`)
+      }
+    } else if (event === 'onMsgInfoListUpdate') {
+      if (process.env.QQNT_BRIDGE_LOG_MSG_INFO_UPDATES === '1') {
+        log('info', `native callback listener=${name} event=${event} ${summarizeCallbackArgs(args)}`)
       }
     } else {
       log('info', `native callback listener=${name} event=${event} ${summarizeCallbackArgs(args)}`)

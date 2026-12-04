@@ -27,6 +27,23 @@ const GROUP_IMAGE_RKEY_KIND = 20
 const QQ_IMAGE_ORIGIN = 'https://multimedia.nt.qq.com.cn'
 const QQ_FLASH_SLICE_UPLOAD_URL = 'https://multimedia.qfile.qq.com/sliceupload'
 const DEFAULT_PACKET_TIMEOUT_MS = 10_000
+const LAZY_UPLOAD_SOURCE = Symbol('qq-lazy-upload-source')
+
+/** 构造按需打开的上传流：命中秒传时不会触发 `open`，未命中走 Highway 时才打开读取。 */
+export function lazyUploadSource(
+  open: () => Promise<AsyncIterable<Uint8Array>> | AsyncIterable<Uint8Array>,
+): AsyncIterable<Uint8Array> {
+  return {
+    [LAZY_UPLOAD_SOURCE]: true,
+    async *[Symbol.asyncIterator]() {
+      yield* await open()
+    },
+  } as AsyncIterable<Uint8Array> & { [LAZY_UPLOAD_SOURCE]: true }
+}
+
+function isLazyUploadSource(source: AsyncIterable<Uint8Array>): boolean {
+  return Boolean((source as { [LAZY_UPLOAD_SOURCE]?: unknown })[LAZY_UPLOAD_SOURCE])
+}
 
 type PacketResponse = Buffer | Uint8Array | {
   result?: number
@@ -83,6 +100,7 @@ export class QQPacketClient {
   private located = false
   private highwaySession?: { value: HighwaySession, createdAt: number }
   private highwaySessionRefresh?: Promise<HighwaySession>
+  private preferredHighwayServer?: string
   private highwaySequence = 0
   private flashTransferSequence = 0
 
@@ -104,13 +122,20 @@ export class QQPacketClient {
     source: AsyncIterable<Uint8Array>,
     signal?: AbortSignal,
   ): Promise<PreparedImageUpload> {
+    const startedAt = this.now()
     const plan = await this.prepareImageUpload(chatType, peerUid, spec)
+    const prepareMs = Math.max(0, this.now() - startedAt)
     const upload = plan.upload
-    const chunks = exactBlocks(source, spec.size, HIGHWAY_BLOCK_SIZE, signal)
     if (!plan.highway) {
-      for await (const _chunk of chunks) { /* 秒传命中时消费完请求流 */ }
+      if (!isLazyUploadSource(source)) {
+        const chunks = exactBlocks(source, spec.size, HIGHWAY_BLOCK_SIZE, signal)
+        for await (const _chunk of chunks) { /* 秒传命中时消费完请求流 */ }
+      }
+      log('info', `QQ image upload complete mode=fast-upload chatType=${chatType} peer=${peerUid} size=${spec.size} picType=${spec.picType} picSubType=${spec.picSubType ?? 0} blocks=0 prepareMs=${prepareMs} uploadMs=0`)
       return upload
     }
+    const uploadStartedAt = this.now()
+    const chunks = exactBlocks(source, spec.size, HIGHWAY_BLOCK_SIZE, signal)
     const { session, extendInfo, commandId, sequenceStart } = plan.highway
     let offset = 0
     let blockIndex = 0
@@ -122,6 +147,8 @@ export class QQPacketClient {
       await this.uploadHighwayBlock(session, selfUin, frame, signal)
       offset += chunk.length
     }
+    const uploadMs = Math.max(0, this.now() - uploadStartedAt)
+    log('info', `QQ image upload complete mode=highway chatType=${chatType} peer=${peerUid} size=${spec.size} picType=${spec.picType} picSubType=${spec.picSubType ?? 0} blocks=${blockIndex} prepareMs=${prepareMs} uploadMs=${uploadMs}`)
     return upload
   }
 
@@ -632,7 +659,14 @@ export class QQPacketClient {
     signal?: AbortSignal,
   ): Promise<void> {
     let lastError: unknown
-    for (const server of session.servers) {
+    const orderedServers = this.preferredHighwayServer
+      ? [
+          ...session.servers.filter((server) => `${server.host}:${server.port}` === this.preferredHighwayServer),
+          ...session.servers.filter((server) => `${server.host}:${server.port}` !== this.preferredHighwayServer),
+        ]
+      : session.servers
+    for (const server of orderedServers) {
+      const serverKey = `${server.host}:${server.port}`
       try {
         const response = await this.fetchImpl(
           `http://${server.host}:${server.port}/cgi-bin/httpconn?htcmd=0x6FF0087&uin=${encodeURIComponent(selfUin)}`,
@@ -643,9 +677,11 @@ export class QQPacketClient {
         )
         if (!response.ok) throw new Error(`Highway HTTP ${response.status}: ${await response.text()}`)
         decodeHighwayResponse(new Uint8Array(await response.arrayBuffer()))
+        this.preferredHighwayServer = serverKey
         return
       } catch (error) {
         if (signal?.aborted) throw signal.reason ?? error
+        log('warn', `QQ Highway upload server failed server=${serverKey}: ${errorMessage(error)}`)
         lastError = error
       }
     }

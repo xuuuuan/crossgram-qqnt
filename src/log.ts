@@ -15,6 +15,7 @@ export const slowHttpLogPath = process.env.QQNT_BRIDGE_SLOW_HTTP_LOG
 const slowHttpKeys = new Map<string, Set<string>>()
 const guardedConsoleStreams = new WeakSet<object>()
 const rotatingLogSizes = new Map<string, number>()
+const ensuredLogDirectories = new Set<string>()
 const DEFAULT_LOG_MAX_BYTES = 64 * 1024 * 1024
 const DEFAULT_LOG_BACKUPS = 3
 
@@ -65,7 +66,11 @@ export function appendRotatingLog(path: string, content: string, options: {
   const backups = options.backups ?? positiveInteger(process.env.QQNT_BRIDGE_LOG_BACKUPS)
     ?? DEFAULT_LOG_BACKUPS
   const bytes = Buffer.byteLength(content, 'utf8')
-  mkdirSync(dirname(path), { recursive: true })
+  const directory = dirname(path)
+  if (!ensuredLogDirectories.has(directory)) {
+    mkdirSync(directory, { recursive: true })
+    ensuredLogDirectories.add(directory)
+  }
   let size = rotatingLogSizes.get(path)
   if (size === undefined) {
     try {
@@ -78,7 +83,16 @@ export function appendRotatingLog(path: string, content: string, options: {
     rotateLog(path, backups)
     size = 0
   }
-  appendFileSync(path, content, 'utf8')
+  try {
+    appendFileSync(path, content, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    ensuredLogDirectories.delete(directory)
+    mkdirSync(directory, { recursive: true })
+    ensuredLogDirectories.add(directory)
+    appendFileSync(path, content, 'utf8')
+    size = 0
+  }
   rotatingLogSizes.set(path, size + bytes)
 }
 

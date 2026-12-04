@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import * as generated from './generated/qqnt/packet_pb.js'
 import type { KernelMsgService } from './kernel-types.js'
 import type { PacketAddon } from './packet-addon.js'
-import { QQPacketClient } from './packet-client.js'
+import { lazyUploadSource, QQPacketClient } from './packet-client.js'
 import {
   decodeDirectMessageResponse, decodeFlashApplyFilesetResponse, decodeFlashApplyUploadResponse,
   decodeFlashPrepareUploadResponse, decodeFlashSliceUploadResponse, decodeGroupFileFeedResponse,
@@ -809,6 +809,126 @@ describe('direct QQ upload protocol', () => {
     await expect(client.uploadImage(1, 'friend', '1', {
       name: 'x.png', size: 2, md5: '00'.repeat(16), sha1: '11'.repeat(20), picType: 1001,
     }, (async function* () { yield Buffer.from([1]) })())).rejects.toThrow('expected 2 bytes, received 1')
+  })
+
+  it('skips opening a lazy upload source on fast-upload hit and opens it only on Highway miss', async () => {
+    const bytes = Buffer.from('favorite-gif-bytes')
+    const md5 = createHash('md5').update(bytes).digest('hex')
+    const sha1 = createHash('sha1').update(bytes).digest('hex')
+    const msgInfoBody = pb([field(1, pb([field(2, Buffer.from('fav-uuid'))]))])
+    const fastResponse = oidb(pb([field(2, pb([
+      field(6, pb([field(1, msgInfoBody)])),
+    ]))]))
+    const highwayImageResponse = oidb(pb([field(2, pb([
+      field(1, Buffer.from('fav-ukey')),
+      field(3, pb([u(1, 0x0100007f), u(2, 80)])),
+      field(6, pb([field(1, msgInfoBody)])),
+    ]))]))
+    const sessionResponse = pb([field(0x501, pb([
+      field(1, Buffer.from('session-ticket')),
+      field(3, pb([u(1, 1), field(2, pb([fixed(2, 0x0100007f), u(3, 8080)]))])),
+    ]))])
+    let nextImageResponse = fastResponse
+    const send = vi.fn(async (command: string) => ({
+      rspbuffer: command.startsWith('OidbSvcTrpcTcp') ? nextImageResponse : sessionResponse,
+    }))
+    const addon = {
+      sendPacket: vi.fn((sender, command, payload) => sender(command, payload)),
+      installSendHook: vi.fn(() => ({
+        moduleBase: '0x1', locator: 'test', timeDateStamp: 0, sizeOfImage: 0,
+        anchorRva: 0, xrefRva: 0, functionRva: 0, converterRva: 0, responseRva: 0,
+      })),
+    } as unknown as PacketAddon
+    const fetchMock = vi.fn(async () => new Response(highwayResponse()))
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const client = new QQPacketClient({
+      sendSsoCmdReqByContend: send as NonNullable<KernelMsgService['sendSsoCmdReqByContend']>,
+    }, { addon, fetch: fetchMock as unknown as typeof globalThis.fetch })
+
+    const openFast = vi.fn(async () => (async function* () { yield bytes })())
+    const fastUploaded = await client.uploadImage(2, '1002974327', '1715311957', {
+      name: 'fav.gif', size: bytes.length, md5, sha1, width: 100, height: 100, picType: 2000, picSubType: 1,
+    }, lazyUploadSource(openFast))
+
+    expect(fastUploaded.fileUuid).toBe('fav-uuid')
+    expect(openFast).not.toHaveBeenCalled()
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(logSpy.mock.calls.map(([line]) => String(line))).toEqual(expect.arrayContaining([
+      expect.stringMatching(/QQ image upload complete mode=fast-upload .* picType=2000 picSubType=1 blocks=0/),
+    ]))
+
+    nextImageResponse = highwayImageResponse
+    const openHighway = vi.fn(async () => (async function* () { yield bytes })())
+    const highwayUploaded = await client.uploadImage(2, '1002974327', '1715311957', {
+      name: 'fav.gif', size: bytes.length, md5, sha1, width: 100, height: 100, picType: 2000, picSubType: 1,
+    }, lazyUploadSource(openHighway))
+
+    expect(highwayUploaded.fileUuid).toBe('fav-uuid')
+    expect(openHighway).toHaveBeenCalledOnce()
+    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(logSpy.mock.calls.map(([line]) => String(line))).toEqual(expect.arrayContaining([
+      expect.stringMatching(/QQ image upload complete mode=highway .* picType=2000 picSubType=1 blocks=1/),
+    ]))
+    logSpy.mockRestore()
+  })
+
+  it('prefers the last working Highway server across subsequent blocks after a server failure', async () => {
+    const bytes = Buffer.alloc(HIGHWAY_BLOCK_SIZE + 5, 0x33)
+    const md5 = createHash('md5').update(bytes).digest('hex')
+    const sha1 = createHash('sha1').update(bytes).digest('hex')
+    const msgInfoBody = pb([field(1, pb([field(2, Buffer.from('multi-uuid'))]))])
+    const imageResponse = oidb(pb([field(2, pb([
+      field(1, Buffer.from('multi-ukey')),
+      field(3, pb([u(1, 0x0100007f), u(2, 80)])),
+      field(6, pb([field(1, msgInfoBody)])),
+    ]))]))
+    // 两个候选服务器：127.0.0.1:8081（首次失败）和 127.0.0.1:8082（可用）。
+    const sessionResponse = pb([field(0x501, pb([
+      field(1, Buffer.from('session-ticket')),
+      field(3, pb([
+        u(1, 1),
+        field(2, pb([fixed(2, 0x0100007f), u(3, 8081)])),
+        field(2, pb([fixed(2, 0x0100007f), u(3, 8082)])),
+      ])),
+    ]))])
+    const send = vi.fn(async (command: string) => ({
+      rspbuffer: command.startsWith('OidbSvcTrpcTcp') ? imageResponse : sessionResponse,
+    }))
+    const addon = {
+      sendPacket: vi.fn((sender, command, payload) => sender(command, payload)),
+      installSendHook: vi.fn(() => ({
+        moduleBase: '0x1', locator: 'test', timeDateStamp: 0, sizeOfImage: 0,
+        anchorRva: 0, xrefRva: 0, functionRva: 0, converterRva: 0, responseRva: 0,
+      })),
+    } as unknown as PacketAddon
+    const attemptedUrls: string[] = []
+    const fetchMock = vi.fn(async (url: string | URL | Request) => {
+      const target = String(url)
+      attemptedUrls.push(target)
+      if (target.includes(':8081/')) {
+        throw new Error('connect ETIMEDOUT 127.0.0.1:8081')
+      }
+      return new Response(highwayResponse())
+    })
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const client = new QQPacketClient({
+      sendSsoCmdReqByContend: send as NonNullable<KernelMsgService['sendSsoCmdReqByContend']>,
+    }, { addon, fetch: fetchMock as unknown as typeof globalThis.fetch })
+
+    await client.uploadImage(1, 'u_friend', '1715311957', {
+      name: 'two-blocks.png', size: bytes.length, md5, sha1, width: 1, height: 1, picType: 1001,
+    }, (async function* () { yield bytes })())
+
+    // 第一块先试 8081 失败再切到 8082；第二块直接优先命中的 8082，不再重复踩 8081。
+    expect(attemptedUrls).toEqual([
+      'http://127.0.0.1:8081/cgi-bin/httpconn?htcmd=0x6FF0087&uin=1715311957',
+      'http://127.0.0.1:8082/cgi-bin/httpconn?htcmd=0x6FF0087&uin=1715311957',
+      'http://127.0.0.1:8082/cgi-bin/httpconn?htcmd=0x6FF0087&uin=1715311957',
+    ])
+    expect(warnSpy.mock.calls.map(([line]) => String(line))).toEqual(expect.arrayContaining([
+      expect.stringContaining('QQ Highway upload server failed server=127.0.0.1:8081'),
+    ]))
+    warnSpy.mockRestore()
   })
 })
 

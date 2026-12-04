@@ -502,6 +502,8 @@ export interface QQSendMediaSpec {
   width?: number
   height?: number
   duration?: number
+  /** 图片子类型（如 0=普通图片、1=收藏表情）；缺省按 0 处理。 */
+  picSubType?: number
   thumbnail?: {
     size: number
     md5: string

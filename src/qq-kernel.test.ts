@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { createServer } from 'node:http'
 import { deflateRawSync } from 'node:zlib'
 import { Readable } from 'node:stream'
 import { once } from 'node:events'
@@ -23,8 +24,9 @@ import {
 } from './upload-protocol.js'
 import { encodePtt } from './silk-audio.js'
 import {
-  GroupReactionNotifySchema, PushMessageEnvelopeSchema,
-  SendMessageRequestSchema, SendMessageResponseSchema,
+  GroupReactionNotifySchema, HttpConnResponseSchema, ImageMsgInfoBodySchema, ImageMsgInfoSchema,
+  ImageUploadRequestSchema, ImageUploadResponseSchema, OidbEnvelopeSchema,
+  PushMessageEnvelopeSchema, SendMessageRequestSchema, SendMessageResponseSchema,
 } from './generated/qqnt/packet_pb.js'
 
 const execFileAsync = promisify(execFile)
@@ -9052,6 +9054,382 @@ it('drops zero-peer sidecars while preserving the paired group service message',
     })
     bridge.detach()
   })
+
+  it('caches remote favorite sticker digests across sends and restarts for zero-download fast-upload', async () => {
+    const f = fixture()
+    const directory = await mkdtemp(join(tmpdir(), 'qqnt-fav-digest-cache-'))
+    const digestDir = join(directory, 'digest')
+    tempPaths.push(directory)
+    const gifBytes = Buffer.from([
+      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x20, 0x00, 0x18, 0x00,
+      0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x2c,
+      0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x18, 0x00, 0x00, 0x02,
+      0x02, 0x44, 0x01, 0x00, 0x3b,
+    ])
+    const expectedMd5 = createHash('md5').update(gifBytes).digest('hex')
+    const expectedSha1 = createHash('sha1').update(gifBytes).digest('hex')
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(gifBytes, {
+      status: 200,
+      headers: { 'content-type': 'image/gif', 'content-length': String(gifBytes.length) },
+    }))
+    // 模拟命中秒传：不消费 lazyUploadSource，从而零下载、零读盘。
+    f.imageUpload.mockImplementation(async (_chat, _peer, _self, spec) => ({
+      fileUuid: `fast-${spec.md5}`, ipv4s: [], msgInfo: Buffer.from('msg-info'), msgInfoBodies: [],
+    }))
+
+    const bridge = new QQKernelBridge({ favoriteStickerDigestCacheDir: digestDir })
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: directory })
+
+    const sticker = (): Extract<QQStickerReference, { kind: 'favorite' }> => ({
+      kind: 'favorite',
+      resId: `${expectedMd5}.gif`,
+      md5: expectedMd5,
+      name: `${expectedMd5}.gif`,
+      url: 'https://p.qpic.cn/favorite/cached-test.gif',
+      animated: true,
+    })
+
+    await bridge.send({ conversationId: '1002974327', sticker: sticker() }, Readable.from([]))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(f.imageUpload).toHaveBeenNthCalledWith(1, 2, '1002974327', '10000', expect.objectContaining({
+      size: gifBytes.length,
+      md5: expectedMd5,
+      sha1: expectedSha1,
+      width: 32,
+      height: 24,
+      picType: 2000,
+      picSubType: 1,
+    }), expect.any(Object))
+
+    // 第二次发送直接命中内存摘要缓存，不触发任何网络拉取。
+    await bridge.send({ conversationId: '1002974327', sticker: sticker() }, Readable.from([]))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(f.imageUpload).toHaveBeenCalledTimes(2)
+    bridge.detach()
+
+    // 重启并重新挂载同一个摘要缓存目录，仍零下载命中秒传。
+    const restarted = new QQKernelBridge({ favoriteStickerDigestCacheDir: digestDir })
+    restarted.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: directory })
+    await restarted.send({ conversationId: '1002974327', sticker: sticker() }, Readable.from([]))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(f.imageUpload).toHaveBeenCalledTimes(3)
+    restarted.detach()
+  })
+
+  it('passively warms favorite sticker digest on full openSticker reads without poisoning on aborted reads', async () => {
+    const f = fixture()
+    const directory = await mkdtemp(join(tmpdir(), 'qqnt-fav-passive-warm-'))
+    tempPaths.push(directory)
+    const pngBytes = completePng(48, 36, 4096)
+    const md5 = createHash('md5').update(pngBytes).digest('hex')
+    const sha1 = createHash('sha1').update(pngBytes).digest('hex')
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(pngBytes.subarray(0, 64))
+        controller.enqueue(pngBytes.subarray(64, 2048))
+        controller.enqueue(pngBytes.subarray(2048))
+        controller.close()
+      },
+    }), {
+      status: 200,
+      headers: { 'content-type': 'image/png', 'content-length': String(pngBytes.length) },
+    }))
+    f.imageUpload.mockImplementation(async (_chat, _peer, _self, spec) => ({
+      fileUuid: `fast-${spec.md5}`, ipv4s: [], msgInfo: Buffer.from('msg-info'), msgInfoBodies: [],
+    }))
+
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: directory })
+    const makeRef = (): Extract<QQStickerReference, { kind: 'favorite' }> => ({
+      kind: 'favorite', resId: md5, md5, name: `${md5}.png`,
+      url: 'https://p.qpic.cn/favorite/warm.png', animated: false,
+    })
+
+    // 中途截断的读取（模拟客户端 Range 预读）不得写入错误摘要。
+    const partial = await bridge.openSticker(makeRef())
+    for await (const _chunk of partial.stream) {
+      break
+    }
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // 完整读取到 EOF 后自动预热摘要缓存。
+    const full = await bridge.openSticker(makeRef())
+    const chunks: Buffer[] = []
+    for await (const chunk of full.stream) chunks.push(Buffer.from(chunk))
+    expect(Buffer.concat(chunks)).toEqual(pngBytes)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    // 随后的首次发送直接复用刚预热的摘要，零额外拉取。
+    await bridge.send({ conversationId: '1002974327', sticker: makeRef() }, Readable.from([]))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(f.imageUpload).toHaveBeenCalledWith(2, '1002974327', '10000', expect.objectContaining({
+      size: pngBytes.length, md5, sha1, width: 48, height: 36, picType: 1001, picSubType: 1,
+    }), expect.any(Object))
+    bridge.detach()
+  })
+
+  it('reuses bounded local favorite sticker file cache on Highway misses and evicts LRU entries', async () => {
+    const f = fixture()
+    const directory = await mkdtemp(join(tmpdir(), 'qqnt-fav-file-cache-'))
+    const fileCacheDir = join(directory, 'files')
+    tempPaths.push(directory)
+    const firstBytes = completePng(16, 16, 128)
+    const secondBytes = completePng(20, 20, 128)
+    const firstMd5 = createHash('md5').update(firstBytes).digest('hex')
+    const secondMd5 = createHash('md5').update(secondBytes).digest('hex')
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const target = String(input)
+      const bytes = target.includes('first') ? firstBytes : secondBytes
+      return new Response(bytes, {
+        status: 200,
+        headers: { 'content-type': 'image/png', 'content-length': String(bytes.length) },
+      })
+    })
+    // 默认 f.imageUpload 会遍历消费 source，正好模拟未命中秒传走 Highway 上传。
+
+    const bridge = new QQKernelBridge({
+      favoriteStickerFileCacheDir: fileCacheDir,
+      favoriteStickerFileCacheMaxBytes: firstBytes.length + 32,
+    })
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: directory })
+
+    const firstRef = (): Extract<QQStickerReference, { kind: 'favorite' }> => ({
+      kind: 'favorite', resId: firstMd5, md5: firstMd5, name: 'first.png',
+      url: 'https://p.qpic.cn/favorite/first.png', animated: false,
+    })
+    const secondRef = (): Extract<QQStickerReference, { kind: 'favorite' }> => ({
+      kind: 'favorite', resId: secondMd5, md5: secondMd5, name: 'second.png',
+      url: 'https://p.qpic.cn/favorite/second.png', animated: false,
+    })
+
+    await bridge.send({ conversationId: '1002974327', sticker: firstRef() }, Readable.from([]))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(f.sentBodies.at(-1)).toEqual(firstBytes)
+
+    // 再次发送走 Highway 消费流，以及 openSticker，均直接命中本地文件缓存，零远端拉取。
+    await bridge.send({ conversationId: '1002974327', sticker: firstRef() }, Readable.from([]))
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(f.sentBodies.at(-1)).toEqual(firstBytes)
+    const opened = await bridge.openSticker(firstRef())
+    const readChunks: Buffer[] = []
+    for await (const chunk of opened.stream) readChunks.push(Buffer.from(chunk))
+    expect(Buffer.concat(readChunks)).toEqual(firstBytes)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // 写入第二张超出容量上限的收藏表情，应淘汰较早的 firstMd5 缓存文件。
+    await bridge.send({ conversationId: '1002974327', sticker: secondRef() }, Readable.from([]))
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    const remaining = (await readdir(fileCacheDir)).filter((name) => name.endsWith('.cache'))
+    expect(remaining).toEqual([`${secondMd5}.cache`])
+    bridge.detach()
+  })
+
+  it('refreshes stale cached favorite sticker digest and retries when remote bytes change on Highway miss', async () => {
+    const f = fixture()
+    const directory = await mkdtemp(join(tmpdir(), 'qqnt-fav-stale-digest-'))
+    const digestDir = join(directory, 'digest')
+    tempPaths.push(directory)
+    const oldBytes = completePng(10, 10, 16)
+    const newBytes = completePng(30, 20, 64)
+    const oldMd5 = createHash('md5').update(oldBytes).digest('hex')
+    const oldSha1 = createHash('sha1').update(oldBytes).digest('hex')
+    const newMd5 = createHash('md5').update(newBytes).digest('hex')
+    const newSha1 = createHash('sha1').update(newBytes).digest('hex')
+    await mkdir(digestDir, { recursive: true })
+    await writeFile(join(digestDir, '10000.json'), JSON.stringify({
+      version: 1,
+      entries: {
+        [oldMd5]: { size: oldBytes.length, md5: oldMd5, sha1: oldSha1, width: 10, height: 10, mimeType: 'image/png' },
+      },
+    }))
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => new Response(newBytes, {
+      status: 200,
+      headers: { 'content-type': 'image/png', 'content-length': String(newBytes.length) },
+    }))
+
+    const bridge = new QQKernelBridge({ favoriteStickerDigestCacheDir: digestDir })
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: directory })
+
+    await bridge.send({
+      conversationId: '1002974327',
+      sticker: {
+        kind: 'favorite', resId: oldMd5, md5: oldMd5, name: 'changing.png',
+        url: 'https://p.qpic.cn/favorite/changing.png', animated: false,
+      },
+    }, Readable.from([]))
+
+    // 首次带旧摘要未命中秒传、拉流发现远端内容变化，刷新摘要后重试并成功上传新字节。
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(f.imageUpload).toHaveBeenCalledTimes(2)
+    expect(f.imageUpload).toHaveBeenNthCalledWith(1, 2, '1002974327', '10000', expect.objectContaining({
+      size: oldBytes.length, md5: oldMd5, sha1: oldSha1,
+    }), expect.any(Object))
+    expect(f.imageUpload).toHaveBeenNthCalledWith(2, 2, '1002974327', '10000', expect.objectContaining({
+      size: newBytes.length, md5: newMd5, sha1: newSha1, width: 30, height: 20,
+    }), expect.any(Object))
+    expect(f.sentBodies.at(-1)).toEqual(newBytes)
+    bridge.detach()
+  })
+
+  it('single-flights concurrent cold remote favorite sticker downloads', async () => {
+    const f = fixture()
+    const directory = await mkdtemp(join(tmpdir(), 'qqnt-fav-singleflight-'))
+    const fileCacheDir = join(directory, 'files')
+    tempPaths.push(directory)
+    const bytes = completePng(24, 24, 32)
+    const md5 = createHash('md5').update(bytes).digest('hex')
+    let releaseFetch!: () => void
+    const fetchGate = new Promise<void>((resolve) => { releaseFetch = resolve })
+    const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      await fetchGate
+      return new Response(bytes, {
+        status: 200,
+        headers: { 'content-type': 'image/png', 'content-length': String(bytes.length) },
+      })
+    })
+    f.imageUpload.mockImplementation(async (_chat, _peer, _self, spec) => ({
+      fileUuid: `fast-${spec.md5}`, ipv4s: [], msgInfo: Buffer.from('msg-info'), msgInfoBodies: [],
+    }))
+
+    const bridge = new QQKernelBridge({ favoriteStickerFileCacheDir: fileCacheDir })
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: directory })
+
+    const makeRef = (): Extract<QQStickerReference, { kind: 'favorite' }> => ({
+      kind: 'favorite', resId: md5, md5, name: 'same.png',
+      url: 'https://p.qpic.cn/favorite/same.png', animated: false,
+    })
+    const first = bridge.send({ conversationId: '1002974327', sticker: makeRef() }, Readable.from([]))
+    const second = bridge.send({ conversationId: '1002974327', sticker: makeRef() }, Readable.from([]))
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    releaseFetch()
+    await Promise.all([first, second])
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(f.imageUpload).toHaveBeenCalledTimes(2)
+    bridge.detach()
+  })
+
+  it('forwards optional picSubType and MIME-derived picType in prepareMediaUpload and validates invalid values', async () => {
+    const f = fixture()
+    const prepareSpy = vi.spyOn(QQPacketClient.prototype, 'prepareImageUpload').mockResolvedValue({
+      upload: { fileUuid: 'prepared-uuid', ipv4s: [], msgInfo: Buffer.from('info'), msgInfoBodies: [] },
+    })
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+
+    const plan = await bridge.prepareMediaUpload('1002974327', {
+      kind: 'image',
+      name: 'sticker.bin',
+      mimeType: 'image/gif',
+      size: 123,
+      md5: '00'.repeat(16),
+      sha1: '11'.repeat(20),
+      width: 64,
+      height: 64,
+      picSubType: 1,
+    })
+    expect(plan.prepared).toMatchObject({ kind: 'image', fileUuid: 'prepared-uuid' })
+    expect(prepareSpy).toHaveBeenCalledWith(2, '1002974327', expect.objectContaining({
+      picType: 2000,
+      picSubType: 1,
+    }))
+
+    await expect(bridge.prepareMediaUpload('1002974327', {
+      kind: 'image',
+      name: 'bad.png',
+      size: 10,
+      md5: '00'.repeat(16),
+      sha1: '11'.repeat(20),
+      picSubType: -1,
+    })).rejects.toThrow('picSubType must be a non-negative integer')
+    bridge.detach()
+  })
+
+  it('throttles duplicate onMsgInfoListUpdate log storms while still logging and dispatching real edits', async () => {
+    const f = fixture()
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+    const events: QQEvent[] = []
+    const iterator = bridge.subscribe()[Symbol.asyncIterator]()
+    const draining = (async () => {
+      while (true) {
+        const next = await iterator.next()
+        if (next.done) break
+        events.push(next.value)
+      }
+    })()
+
+    const initial: MsgRecord = {
+      ...f.message,
+      msgId: 'storm-msg-1',
+      msgSeq: '9001',
+      chatType: 2,
+      peerUid: '1002974327',
+      peerUin: '1002974327',
+      peerName: 'Test Group',
+      senderUid: 'u_noisy',
+      senderUin: '20002',
+      sendNickName: 'Noisy',
+      sendType: 0,
+      sendStatus: 2,
+      elements: [{ elementType: 1, elementId: 'e1', textElement: { content: 'hello' } }],
+    }
+    await f.emitMessages([initial])
+    await vi.waitFor(() => expect(events).toHaveLength(1))
+
+    let fakeNow = 1_800_000_000_000
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow)
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    for (let index = 0; index < 20; index++) {
+      f.emitMessages([initial])
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    const duplicateLines = logSpy.mock.calls.map(([line]) => String(line))
+    expect(duplicateLines.filter((line) => line.includes('native callback'))).toHaveLength(0)
+    expect(duplicateLines.filter((line) => line.includes('native message batch'))).toHaveLength(0)
+    expect(duplicateLines.filter((line) => line.includes('native message event'))).toHaveLength(0)
+    expect(duplicateLines.filter((line) => line.includes('native message duplicate suppressed'))).toEqual([
+      expect.stringContaining('source=onMsgInfoListUpdate count=1 latestId=storm-msg-1'),
+    ])
+    expect(events).toHaveLength(1)
+
+    // 跨过 60 秒限流窗口后，汇总输出期间被静默的重复次数。
+    fakeNow += 60_001
+    f.emitMessages([initial])
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    dateNowSpy.mockRestore()
+    const afterWindowLines = logSpy.mock.calls.map(([line]) => String(line))
+    expect(afterWindowLines.filter((line) => line.includes('native message duplicate suppressed'))).toEqual([
+      expect.stringContaining('source=onMsgInfoListUpdate count=1 latestId=storm-msg-1'),
+      expect.stringContaining('source=onMsgInfoListUpdate count=20 latestId=storm-msg-1'),
+    ])
+
+    // 当 onMsgInfoListUpdate 携带真正的变化（例如 msgSeq 补全 / 表情回应变更）时，照常记录并派发事件。
+    logSpy.mockClear()
+    await f.emitMessages([{
+      ...initial,
+      msgSeq: '9002',
+    }])
+    await vi.waitFor(() => expect(events).toHaveLength(2))
+    expect(events[1]).toMatchObject({ type: 'message-edit', message: { id: 'storm-msg-1', msgSeq: '9002' } })
+    const editLines = logSpy.mock.calls.map(([line]) => String(line))
+    expect(editLines.some((line) => line.includes('native message event source=onMsgInfoListUpdate id=storm-msg-1'))).toBe(true)
+
+    logSpy.mockClear()
+    await f.emitMessages([{
+      ...initial,
+      msgSeq: '9002',
+      emojiLikesList: [{ emojiId: '76', emojiType: '1', likesCnt: '1', isClicked: true }],
+    }])
+    await vi.waitFor(() => expect(events).toHaveLength(3))
+    expect(events[2]).toMatchObject({ type: 'message-reactions', target: { messageId: 'storm-msg-1' } })
+    const reactionLines = logSpy.mock.calls.map(([line]) => String(line))
+    expect(reactionLines.some((line) => line.includes('native message event source=onMsgInfoListUpdate id=storm-msg-1'))).toBe(true)
+
+    bridge.detach()
+    await iterator.return?.()
+    await draining.catch(() => {})
+  })
 })
 
 describe('QQBridgeServer', () => {
@@ -11325,5 +11703,255 @@ describe('QQBridgeServer', () => {
       '[图片]',
     ])
     expect(elems[1]?.text?.text).toBe('reply via http')
+  })
+
+  it('sends favorite stickers end-to-end over HTTP with passive digest warming, fast-upload skip, file-cache Highway reuse, and picSubType prepare', async () => {
+    const f = fixture()
+    f.imageUpload.mockRestore()
+    f.protocolSend.mockRestore()
+
+    const directory = await mkdtemp(join(tmpdir(), 'qqnt-e2e-fav-sticker-'))
+    tempPaths.push(directory)
+    const digestDir = join(directory, 'digest')
+    const fileCacheDir = join(directory, 'cache')
+
+    const gifBytes = Buffer.from([
+      0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x40, 0x00, 0x30, 0x00,
+      0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0x2c,
+      0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x30, 0x00, 0x00, 0x02,
+      0x02, 0x44, 0x01, 0x00, 0x3b,
+    ])
+    const md5 = createHash('md5').update(gifBytes).digest('hex')
+    const sha1 = createHash('sha1').update(gifBytes).digest('hex')
+
+    let cdnHits = 0
+    const cdnServer = createServer((_request, response) => {
+      cdnHits++
+      response.writeHead(200, {
+        'content-type': 'image/gif',
+        'content-length': String(gifBytes.length),
+      })
+      response.end(gifBytes)
+    })
+    const highwayBodies: Buffer[] = []
+    const highwayServer = createServer((request, response) => {
+      const chunks: Buffer[] = []
+      request.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
+      request.on('end', () => {
+        const frame = Buffer.concat(chunks)
+        const headLength = frame.readUInt32BE(1)
+        const bodyLength = frame.readUInt32BE(5)
+        highwayBodies.push(frame.subarray(9 + headLength, 9 + headLength + bodyLength))
+        const okFrame = Buffer.alloc(10)
+        okFrame[0] = 0x28
+        okFrame[9] = 0x29
+        response.writeHead(200)
+        response.end(okFrame)
+      })
+    })
+    await new Promise<void>((resolve) => cdnServer.listen(0, '127.0.0.1', resolve))
+    await new Promise<void>((resolve) => highwayServer.listen(0, '127.0.0.1', resolve))
+
+    try {
+      const cdnPort = (cdnServer.address() as { port: number }).port
+      const highwayPort = (highwayServer.address() as { port: number }).port
+      let nextMode: 'fast' | 'highway' = 'fast'
+      let sendSeq = 700
+      const sentBySeq = new Map<string, MsgRecord>()
+      const imageRequests: Array<{ command: string, picType?: number, subtype?: number, md5?: string, sha1?: string }> = []
+      f.msg.getMsgsBySeqAndCount.mockImplementation(async (_peer, seq) => ({
+        result: 0, errMsg: '', msgList: sentBySeq.has(seq) ? [sentBySeq.get(seq)!] : [],
+      }))
+
+      const sendPacket = vi.fn(async (command: string, payload: Buffer) => {
+        if (command === 'OidbSvcTrpcTcp.0x11c4_100') {
+          const envelope = fromBinary(OidbEnvelopeSchema, payload)
+          const decoded = fromBinary(ImageUploadRequestSchema, envelope.body)
+          const fileInfo = decoded.upload?.file?.info
+          imageRequests.push({
+            command,
+            picType: fileInfo?.type?.picType,
+            subtype: decoded.upload?.message?.picture?.subtype,
+            md5: fileInfo?.md5,
+            sha1: fileInfo?.sha1,
+          })
+          const msgInfoBody = toBinary(ImageMsgInfoBodySchema, create(ImageMsgInfoBodySchema, {
+            index: { fileUuid: `fav-uuid-${imageRequests.length}` },
+          }))
+          const msgInfo = toBinary(ImageMsgInfoSchema, create(ImageMsgInfoSchema, { bodies: [msgInfoBody] }))
+          const body = toBinary(ImageUploadResponseSchema, create(ImageUploadResponseSchema, {
+            head: { code: 0, message: '' },
+            upload: {
+              ukey: nextMode === 'highway' ? `ukey-${imageRequests.length}` : '',
+              addresses: nextMode === 'highway' ? [{ host: 0x0100007f, port: highwayPort }] : [],
+              msgInfo,
+            },
+          }))
+          return {
+            result: 0,
+            errMsg: '',
+            rspbuffer: Buffer.from(toBinary(OidbEnvelopeSchema, create(OidbEnvelopeSchema, {
+              command: 0x11c4, subCommand: 100, body,
+            }))),
+          }
+        }
+        if (command === 'HttpConn.0x6ff_501') {
+          return {
+            result: 0,
+            errMsg: '',
+            rspbuffer: Buffer.from(toBinary(HttpConnResponseSchema, create(HttpConnResponseSchema, {
+              session: {
+                ticket: Buffer.from('e2e-highway-ticket'),
+                serverGroups: [{ kind: 1, addresses: [{ host: 0x0100007f, port: highwayPort }] }],
+              },
+            }))),
+          }
+        }
+        if (command === 'MessageSvc.PbSendMsg') {
+          const seq = ++sendSeq
+          const nowSeconds = Math.floor(Date.now() / 1000)
+          const sentRecord: MsgRecord = {
+            ...f.message,
+            msgId: `fav-msg-${seq}`,
+            msgSeq: String(seq),
+            chatType: 2,
+            peerUid: '1058754719',
+            peerUin: '1058754719',
+            senderUid: 'self',
+            senderUin: '10000',
+            sendType: 1,
+            sendStatus: 2,
+            msgTime: String(nowSeconds),
+            elements: [{
+              elementType: 2,
+              elementId: `pic-${seq}`,
+              picElement: {
+                fileName: `${md5}.gif`,
+                fileSize: String(gifBytes.length),
+                picWidth: 64,
+                picHeight: 48,
+                md5HexStr: md5,
+                fileUuid: `fav-uuid-${imageRequests.length}`,
+                fileSubId: '',
+                picSubType: 1,
+              },
+            }],
+          }
+          sentBySeq.set(String(seq), sentRecord)
+          queueMicrotask(() => { f.emitSent(sentRecord) })
+          return {
+            result: 0,
+            errMsg: '',
+            rspbuffer: Buffer.from(toBinary(SendMessageResponseSchema, create(SendMessageResponseSchema, {
+              result: 0, sendTime: nowSeconds, sequence: BigInt(seq), clientSequence: BigInt(seq),
+            }))),
+          }
+        }
+        throw new Error(`unexpected packet command: ${command}`)
+      })
+      Object.assign(f.msg, { sendSsoCmdReqByContend: sendPacket })
+
+      const bridge = new QQKernelBridge({
+        packetClient: { addon: packetAddonFixture() },
+        favoriteStickerDigestCacheDir: digestDir,
+        favoriteStickerFileCacheDir: fileCacheDir,
+      })
+      bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: directory })
+      await bridge.resolveConversation(2, '1058754719')
+      server = new QQBridgeServer(bridge, { port: 0 })
+      await server.start()
+      const base = `http://127.0.0.1:${server.address().port}/v1`
+
+      const reference: Extract<QQStickerReference, { kind: 'favorite' }> = {
+        kind: 'favorite',
+        resId: `${md5}.gif`,
+        md5,
+        name: `${md5}.gif`,
+        url: `http://127.0.0.1:${cdnPort}/fav.gif`,
+        animated: true,
+      }
+
+      // 1) 通过 /v1/stickers/asset 完整预览收藏表情：CDN 请求 1 次并被动预热摘要缓存。
+      const assetResponse = await fetch(`${base}/stickers/asset`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(reference),
+      })
+      expect(assetResponse.status).toBe(200)
+      expect(Buffer.from(await assetResponse.arrayBuffer())).toEqual(gifBytes)
+      expect(cdnHits).toBe(1)
+
+      const sendViaHttp = async () => {
+        const manifest = Buffer.from(JSON.stringify({
+          conversationId: '2:1058754719',
+          sticker: reference,
+        })).toString('base64url')
+        const response = await fetch(`${base}/messages`, {
+          method: 'POST',
+          headers: { 'x-qqnt-manifest': manifest },
+          body: new Uint8Array(),
+        })
+        expect(response.status, await response.clone().text()).toBe(200)
+        return await response.json() as { id: string }
+      }
+
+      // 2) 秒传命中：直接复用预热摘要，既不回源 CDN 也不走 Highway。
+      nextMode = 'fast'
+      const fastSent = await sendViaHttp()
+      expect(fastSent.id).toBe('fav-msg-701')
+      expect(cdnHits).toBe(1)
+      expect(highwayBodies).toHaveLength(0)
+      expect(imageRequests[0]).toEqual({
+        command: 'OidbSvcTrpcTcp.0x11c4_100',
+        picType: 2000,
+        subtype: 1,
+        md5: md5.toUpperCase(),
+        sha1: sha1.toUpperCase(),
+      })
+
+      // 3) 首次 Highway 未命中：按需拉取 CDN 并存入本地有界缓存，再上传至 Highway。
+      nextMode = 'highway'
+      const firstHighwaySent = await sendViaHttp()
+      expect(firstHighwaySent.id).toBe('fav-msg-702')
+      expect(cdnHits).toBe(2)
+      expect(highwayBodies).toHaveLength(1)
+      expect(highwayBodies[0]).toEqual(gifBytes)
+
+      // 4) 再次 Highway 未命中：直接读取本地有界文件缓存上传，不再回源 CDN。
+      const secondHighwaySent = await sendViaHttp()
+      expect(secondHighwaySent.id).toBe('fav-msg-703')
+      expect(cdnHits).toBe(2)
+      expect(highwayBodies).toHaveLength(2)
+      expect(highwayBodies[1]).toEqual(gifBytes)
+
+      // 5) /v1/uploads/prepare 透传 picSubType=1 与 MIME 推导的 picType=2000。
+      nextMode = 'fast'
+      const prepareResponse = await fetch(`${base}/uploads/prepare`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          conversationId: '2:1058754719',
+          media: {
+            kind: 'image',
+            name: 'probe.bin',
+            mimeType: 'image/gif',
+            size: gifBytes.length,
+            md5,
+            sha1,
+            width: 64,
+            height: 48,
+            picSubType: 1,
+          },
+        }),
+      })
+      expect(prepareResponse.status, await prepareResponse.clone().text()).toBe(200)
+      await expect(prepareResponse.json()).resolves.toMatchObject({
+        prepared: { kind: 'image', fileUuid: 'fav-uuid-4' },
+      })
+      expect(imageRequests[3]).toMatchObject({ picType: 2000, subtype: 1 })
+    } finally {
+      await new Promise<void>((resolve) => cdnServer.close(() => resolve()))
+      await new Promise<void>((resolve) => highwayServer.close(() => resolve()))
+    }
   })
 })

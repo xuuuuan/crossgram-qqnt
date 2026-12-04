@@ -77,4 +77,18 @@ describe('rotating bridge log', () => {
     await expect(readFile(`${path}.1`, 'utf8')).resolves.toBe('third\n')
     await expect(readFile(`${path}.2`, 'utf8')).resolves.toBe('second\n')
   })
+
+  it('recreates a cached log directory transparently if removed between writes', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'qqnt-bridge-log-recreate-'))
+    paths.push(directory)
+    const nested = join(directory, 'nested')
+    const path = join(nested, 'bridge.log')
+
+    appendRotatingLog(path, 'before\n', { maxBytes: 1024, backups: 2 })
+    await expect(readFile(path, 'utf8')).resolves.toBe('before\n')
+
+    await rm(nested, { recursive: true, force: true })
+    appendRotatingLog(path, 'after\n', { maxBytes: 1024, backups: 2 })
+    await expect(readFile(path, 'utf8')).resolves.toBe('after\n')
+  })
 })

@@ -634,7 +634,7 @@ export class QQBridgeServer {
       if (!body || typeof body.conversationId !== 'string' || !body.media) {
         throw new Error('invalid media upload preparation request')
       }
-      log('info', `HTTP API upload prepare start id=${requestId} conversation=${body.conversationId} kind=${body.media.kind} name=${JSON.stringify(body.media.name)} size=${body.media.size ?? '?'}`)
+      log('info', `HTTP API upload prepare start id=${requestId} conversation=${body.conversationId} kind=${body.media.kind} name=${JSON.stringify(body.media.name)} size=${body.media.size ?? '?'}${body.media.picSubType !== undefined ? ` picSubType=${body.media.picSubType}` : ''}`)
       let plan
       try {
         plan = await this.bridge.prepareMediaUpload(body.conversationId, body.media)
