@@ -14,7 +14,8 @@ import {
   encodeFlashCommitFilesRequest, encodeFlashPrepareUploadRequest, encodeFlashSliceUploadRequest,
   encodeGroupFileFeedRequest, encodeHighwayFrame, encodeHighwaySessionRequest, encodeImageUploadRequest,
   encodePrivateFileMetadataRequest, encodeVideoHighwayExt, encodeVideoUploadRequest, flashTransferFormatCode,
-  FLASH_TRANSFER_BLOCK_SIZE, HIGHWAY_BLOCK_SIZE, QQMediaUploadRejectedError, QQMessageSendRejectedError, VIDEO_THUMBNAIL_BYTES,
+  FLASH_TRANSFER_BLOCK_SIZE, HIGHWAY_BLOCK_SIZE, QQMediaUploadRejectedError, QQMessageSendRejectedError,
+  replySnapshotElements, VIDEO_THUMBNAIL_BYTES,
   VIDEO_THUMBNAIL_HEIGHT, VIDEO_THUMBNAIL_MD5, VIDEO_THUMBNAIL_SHA1, VIDEO_THUMBNAIL_WIDTH,
 } from './upload-protocol.js'
 
@@ -459,8 +460,127 @@ describe('direct QQ upload protocol', () => {
         'aa03250825121f0a0133120334373618dc0320012802320a726573756c742d3437363a0048011801',
         'aa030d0821120708840212001a001801',
         '32230a065b576176655d1006180122020a0b280730033a036b657950c00258b4016a024001',
-        'ea02230a010b100c180d421818633208755f73656e6465723a08755f667269656e64400b5000',
+        'ea02270a010b100c180d2000421a100218633208755f73656e6465723a08755f667269656e64400b5000',
       ])
+  })
+
+  it('embeds the quoted message snapshot and the reply marker in SourceMsg', () => {
+    const request = encodeDirectMessageRequest(2, '1002974327', '1002974327', [
+      { kind: 'reply', reply: {
+        messageId: '99', sequence: '10', senderUin: '12', senderUid: 'u_sender',
+        elems: [
+          create(generated.ElemSchema, { text: { text: 'quoted text' } }),
+          create(generated.ElemSchema, { face: { index: 14 } }),
+        ],
+      } },
+      { kind: 'text', text: 'ok' },
+    ], { clientSequence: 1n, random: 2 })
+    const decoded = fromBinary(generated.SendMessageRequestSchema, request.payload)
+    const source = decoded.body?.richText?.elements[0]?.source
+    expect(source?.flag).toBe(0)
+    expect(source?.reserve?.oriMsgType).toBe(2)
+    expect(source?.elems).toHaveLength(2)
+    expect(source?.elems[0]?.text?.text).toBe('quoted text')
+    expect(source?.elems[1]?.face?.index).toBe(14)
+  })
+
+  it('converts QQNT MsgElements into reply snapshot elements with placeholders for media', () => {
+    expect(replySnapshotElements(undefined)).toEqual([])
+    const elems = replySnapshotElements([
+      {
+        elementType: 7, elementId: 'nested-reply', replyElement: {
+          replayMsgId: '1', sourceMsgTextElems: [], replyMsgRevokeType: 0,
+          sourceMsgIsIncPic: false, sourceMsgExpired: false,
+        },
+      },
+      { elementType: 1, elementId: 'empty-text', textElement: { content: '' } },
+      { elementType: 1, elementId: 'text', textElement: { content: 'hello ' } },
+      {
+        elementType: 1, elementId: 'mention-member', textElement: {
+          content: '@Alice', atType: 2, atUid: '12345', atNtUid: 'u_alice',
+        },
+      },
+      {
+        elementType: 1, elementId: 'mention-all', textElement: {
+          content: '@全体成员', atType: 1, atUid: '0', atNtUid: 'all',
+        },
+      },
+      { elementType: 6, elementId: 'face-small', faceElement: { faceIndex: 14, faceType: 1 } },
+      { elementType: 6, elementId: 'face-ext', faceElement: { faceIndex: 260, faceType: 1 } },
+      {
+        elementType: 6, elementId: 'face-big', faceElement: {
+          faceIndex: 476, faceType: 3, packId: '3', stickerId: '476',
+          sourceType: 1, stickerType: 2, resultId: 'res-476',
+        },
+      },
+      {
+        elementType: 6, elementId: 'face-poke', faceElement: {
+          faceIndex: 1, faceType: 5, spokeSummary: '[拍一拍]',
+        },
+      },
+      {
+        elementType: 11, elementId: 'market-face', marketFaceElement: {
+          itemType: 6, faceInfo: 1, emojiPackageId: 7, subType: 3, mediaType: 1,
+          imageWidth: 300, imageHeight: 300, faceName: 'Wave', emojiId: '0a0b', key: 'k',
+        },
+      },
+      {
+        elementType: 2, elementId: 'pic', picElement: {
+          fileName: 'a.jpg', fileSize: '10', picWidth: 1, picHeight: 1,
+          md5HexStr: 'abcd', fileUuid: 'u1', fileSubId: '',
+        },
+      },
+      {
+        elementType: 5, elementId: 'video', videoElement: {
+          fileName: 'a.mp4', fileTime: 3,
+        },
+      },
+      { elementType: 4, elementId: 'ptt', pttElement: { duration: 2 } },
+      {
+        elementType: 3, elementId: 'file', fileElement: {
+          fileMd5: '', fileName: 'doc.pdf', filePath: '', fileSize: '10',
+          file10MMd5: '', fileSha: '', fileSha3: '', fileUuid: 'f1', fileSubId: '',
+        },
+      },
+      { elementType: 14, elementId: 'md', markdownElement: { content: '**bold**' } },
+      { elementType: 10, elementId: 'ark', arkElement: { bytesData: '{}' } },
+      { elementType: 16, elementId: 'fwd', multiForwardMsgElement: { xmlContent: '<msg/>' } },
+      { elementType: 23, elementId: 'loc', shareLocationElement: { text: '上海' } },
+      { elementType: 12, elementId: 'struct', structMsgElement: { xmlContent: '<msg/>' } },
+      { elementType: 15, elementId: 'giphy', giphyElement: { id: 'g1' } },
+      { elementType: 9, elementId: 'wallet', walletElement: { name: '红包' } },
+      { elementType: 27, elementId: 'bubble', faceBubbleElement: { content: '超级表情' } },
+    ])
+
+    expect(elems.map((e) => e.text?.text ?? (e.face ? `face:${e.face.index}` : e.marketFace ? `mf:${e.marketFace.name}` : `common:${e.common?.serviceType}`)))
+      .toEqual([
+        'hello ',
+        '@Alice',
+        '@全体成员',
+        'face:14',
+        'common:33',
+        'common:37',
+        '[拍一拍]',
+        'mf:[Wave]',
+        '[图片]',
+        '[视频]',
+        '[语音]',
+        '[文件]',
+        '**bold**',
+        '[卡片]',
+        '[聊天记录]',
+        '上海',
+        '[卡片]',
+        '[表情]',
+        '[红包]',
+        '超级表情',
+      ])
+
+    const memberMention = fromBinary(generated.MentionExtraSchema, elems[1]!.text!.mention)
+    expect(memberMention).toMatchObject({ type: 2, uin: 12345, uid: 'u_alice' })
+    const allMention = fromBinary(generated.MentionExtraSchema, elems[2]!.text!.mention)
+    expect(allMention).toMatchObject({ type: 1 })
+    expect(Buffer.from(elems[7]!.marketFace!.faceId).toString('hex')).toBe('0a0b')
   })
 
   it('uses the QQNT client-sequence range for live PbSendMsg requests', () => {

@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { execFile } from 'node:child_process'
 import { promisify, types } from 'node:util'
-import { create, toBinary } from '@bufbuild/protobuf'
+import { create, fromBinary, toBinary } from '@bufbuild/protobuf'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import WebSocket from 'ws'
 import { GroupMsgMask, type ContactMsgBoxInfo, type KernelBuddyService, type KernelGroupService, type KernelModule, type KernelMsgService, type KernelRichMediaService, type KernelRobotService, type KernelSession, type MsgElement, type MsgRecord } from './kernel-types.js'
@@ -22,7 +22,10 @@ import {
   HIGHWAY_BLOCK_SIZE, QQMediaUploadRejectedError, type DirectMessagePart,
 } from './upload-protocol.js'
 import { encodePtt } from './silk-audio.js'
-import { GroupReactionNotifySchema, PushMessageEnvelopeSchema } from './generated/qqnt/packet_pb.js'
+import {
+  GroupReactionNotifySchema, PushMessageEnvelopeSchema,
+  SendMessageRequestSchema, SendMessageResponseSchema,
+} from './generated/qqnt/packet_pb.js'
 
 const execFileAsync = promisify(execFile)
 const avatarFixturePath = process.platform === 'win32' ? process.execPath : '/dev/null'
@@ -2119,6 +2122,121 @@ describe('QQKernelBridge', () => {
       ], 'self',
     )
     expect(f.msg.sendMsg).not.toHaveBeenCalled()
+  })
+
+  it('sends the quoted message snapshot as SourceMsg.elems and falls back to replyToSequence', async () => {
+    const f = fixture()
+    const target: MsgRecord = {
+      ...f.message, msgId: 'target-42', msgSeq: '42',
+      elements: [
+        {
+          elementType: 7, elementId: 'nested-reply', replyElement: {
+            replayMsgId: 'earlier-1', sourceMsgTextElems: [], replyMsgRevokeType: 0,
+            sourceMsgIsIncPic: false, sourceMsgExpired: false,
+          },
+        },
+        { elementType: 1, elementId: 't1', textElement: { content: 'quoted text' } },
+        { elementType: 6, elementId: 't2', faceElement: { faceIndex: 14, faceText: '[微笑]', faceType: 1 } },
+      ],
+    }
+    f.msg.getMsgsByMsgId.mockResolvedValueOnce({ result: 1, errMsg: 'missing', msgList: [] })
+    f.msg.getMsgsBySeqAndCount.mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [target] })
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+
+    await bridge.send({
+      conversationId: 'uid-1715311957', replyToId: 'stale-id', replyToSequence: '42', text: 'hi',
+    }, Readable.from([]))
+
+    expect(f.msg.getMsgsByMsgId).toHaveBeenCalledWith(
+      expect.objectContaining({ peerUid: 'uid-1715311957' }), ['stale-id'],
+    )
+    expect(f.msg.getMsgsBySeqAndCount).toHaveBeenCalledWith(
+      expect.objectContaining({ peerUid: 'uid-1715311957' }), '42', 1, true, true,
+    )
+    const parts = f.protocolSend.mock.calls.at(-1)?.[3] ?? []
+    const reply = parts[0]
+    expect(reply?.kind).toBe('reply')
+    if (reply?.kind !== 'reply') throw new Error('expected a reply part')
+    expect(reply.reply).toMatchObject({
+      messageId: 'target-42', sequence: '42', clientSequence: '42',
+    })
+    const elems = reply.reply.elems ?? []
+    expect(elems).toHaveLength(2)
+    expect(elems[0]?.text?.text).toBe('quoted text')
+    expect(elems[1]?.face?.index).toBe(14)
+  })
+
+  it('skips gray tips when falling back to group replyToSequence and uses placeholders for media snapshots', async () => {
+    const f = fixture()
+    const grayTip: MsgRecord = {
+      ...f.message,
+      msgId: 'gray-tip-571', msgSeq: '571', chatType: 2, peerUid: '1058754719', peerUin: '1058754719',
+      elements: [{
+        elementType: 8, elementId: 'gt1', grayTipElement: {
+          subElementType: 1, revokeElement: {
+            operatorUid: 'u_op', origMsgSenderUid: 'u_sender', isSelfOperate: false, wording: '',
+          },
+        },
+      }],
+    }
+    const groupTarget: MsgRecord = {
+      ...f.message,
+      msgId: 'real-group-571', msgSeq: '571', chatType: 2, peerUid: '1058754719', peerUin: '1058754719',
+      senderUid: 'u_sender', senderUin: '1715311957', sendType: 2,
+      elements: [
+        { elementType: 1, elementId: 'e1', textElement: { content: 'see this ' } },
+        {
+          elementType: 2, elementId: 'e2', picElement: {
+            fileName: 'photo.jpg', fileSize: '123', picWidth: 100, picHeight: 100,
+            md5HexStr: 'deadbeef', fileUuid: 'pic-uuid', fileSubId: '',
+          },
+        },
+      ],
+    }
+    f.msg.getMsgsByMsgId.mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [] })
+    f.msg.getMsgsBySeqAndCount.mockResolvedValueOnce({
+      result: 0, errMsg: '', msgList: [grayTip, groupTarget],
+    })
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+    await bridge.resolveConversation(2, '1058754719')
+
+    await bridge.send({
+      conversationId: '2:1058754719', replyToId: 'stale-group-id', replyToSequence: '571', text: 'got it',
+    }, Readable.from([]))
+
+    expect(f.msg.getMsgsBySeqAndCount).toHaveBeenCalledWith(
+      expect.objectContaining({ chatType: 2, peerUid: '1058754719' }), '571', 8, true, true,
+    )
+    const parts = f.protocolSend.mock.calls.at(-1)?.[3] ?? []
+    const reply = parts[0]
+    expect(reply?.kind).toBe('reply')
+    if (reply?.kind !== 'reply') throw new Error('expected a reply part')
+    expect(reply.reply).toMatchObject({
+      messageId: 'real-group-571', sequence: '571', senderUin: '1715311957', senderUid: 'u_sender',
+    })
+    expect(reply.reply.elems?.map((item) => item.text?.text)).toEqual(['see this ', '[图片]'])
+  })
+
+  it('keeps reply sequence hint when neither msgId nor seq lookup returns a source record', async () => {
+    const f = fixture()
+    f.msg.getMsgsByMsgId.mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [] })
+    f.msg.getMsgsBySeqAndCount.mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [] })
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+
+    await bridge.send({
+      conversationId: 'uid-1715311957', replyToId: '9988', replyToSequence: '77', text: 'fallback',
+    }, Readable.from([]))
+
+    const parts = f.protocolSend.mock.calls.at(-1)?.[3] ?? []
+    const reply = parts[0]
+    expect(reply?.kind).toBe('reply')
+    if (reply?.kind !== 'reply') throw new Error('expected a reply part')
+    expect(reply.reply).toMatchObject({
+      messageId: '9988', sequence: '77', clientSequence: '77', elems: [],
+    })
   })
 
   it('maps QQ animated system faces as stickers, opens their catalog asset, and round-trips metadata', async () => {
@@ -11103,5 +11221,109 @@ describe('QQBridgeServer', () => {
         error: 'modifyMemberRole: not owner (120101005)',
       })
     })
+  })
+
+  it('encodes SourceMsg snapshot and ori_msg_type end-to-end from HTTP reply manifest to PbSendMsg', async () => {
+    const f = fixture()
+    f.protocolSend.mockRestore()
+    const sentPackets: Array<{ command: string, payload: Buffer }> = []
+    const groupTarget: MsgRecord = {
+      ...f.message,
+      msgId: '987654321', msgSeq: '571', chatType: 2, peerUid: '1058754719', peerUin: '1058754719',
+      senderUid: 'u_sender', senderUin: '1715311957', sendType: 0, msgTime: '1800000123',
+      elements: [
+        {
+          elementType: 7, elementId: 'nested', replyElement: {
+            replayMsgId: '1', sourceMsgTextElems: [], replyMsgRevokeType: 0,
+            sourceMsgIsIncPic: false, sourceMsgExpired: false,
+          },
+        },
+        { elementType: 1, elementId: 't1', textElement: { content: 'quoted caption' } },
+        {
+          elementType: 2, elementId: 'p1', picElement: {
+            fileName: 'pic.png', fileSize: '42', picWidth: 10, picHeight: 10,
+            md5HexStr: '0123456789abcdef0123456789abcdef', fileUuid: 'pic-uuid', fileSubId: '',
+          },
+        },
+      ],
+    }
+    const sentRecord: MsgRecord = {
+      ...f.message,
+      msgId: 'sent-reply-572', msgSeq: '572', chatType: 2,
+      peerUid: '1058754719', peerUin: '1058754719',
+      senderUid: 'self', senderUin: '10000', sendType: 1, sendStatus: 2,
+      msgTime: String(Math.floor(Date.now() / 1000)),
+      elements: [
+        {
+          elementType: 7, elementId: 'r1', replyElement: {
+            replayMsgId: '987654321', replayMsgSeq: '571',
+            sourceMsgTextElems: [], replyMsgRevokeType: 0,
+            sourceMsgIsIncPic: true, sourceMsgExpired: false,
+          },
+        },
+        { elementType: 1, elementId: 't2', textElement: { content: 'reply via http' } },
+      ],
+    }
+    f.msg.getMsgsByMsgId.mockResolvedValue({ result: 0, errMsg: '', msgList: [] })
+    f.msg.getMsgsBySeqAndCount.mockImplementation(async (_peer, seq) => ({
+      result: 0, errMsg: '',
+      msgList: seq === '571' ? [groupTarget] : seq === '572' ? [sentRecord] : [],
+    }))
+    const sendPacket = vi.fn(async (command: string, payload: Buffer) => {
+      sentPackets.push({ command, payload: Buffer.from(payload) })
+      queueMicrotask(() => { f.emitSent(sentRecord) })
+      return {
+        result: 0, errMsg: '',
+        rspbuffer: Buffer.from(toBinary(SendMessageResponseSchema, create(SendMessageResponseSchema, {
+          result: 0, sendTime: 1800000200, sequence: 572n, clientSequence: 572n,
+        }))),
+      }
+    })
+    Object.assign(f.msg, { sendSsoCmdReqByContend: sendPacket })
+    const bridge = new QQKernelBridge({ packetClient: { addon: packetAddonFixture() } })
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+    await bridge.resolveConversation(2, '1058754719')
+    server = new QQBridgeServer(bridge, { port: 0 })
+    await server.start()
+
+    const manifest = Buffer.from(JSON.stringify({
+      conversationId: '2:1058754719',
+      replyToId: 'stale-group-msg',
+      replyToSequence: '571',
+      text: 'reply via http',
+    })).toString('base64url')
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/messages`, {
+      method: 'POST',
+      headers: { 'x-qqnt-manifest': manifest },
+      body: new Uint8Array(),
+    })
+
+    expect(response.status, await response.clone().text()).toBe(200)
+    await expect(response.json()).resolves.toMatchObject({
+      id: 'sent-reply-572',
+      replyToId: '987654321',
+    })
+    expect(sentPackets).toHaveLength(1)
+    expect(sentPackets[0]!.command).toBe('MessageSvc.PbSendMsg')
+    const decoded = fromBinary(SendMessageRequestSchema, sentPackets[0]!.payload)
+    const elems = decoded.body?.richText?.elements ?? []
+    expect(elems).toHaveLength(2)
+    expect(elems[0]?.source).toMatchObject({
+      originalSequences: [571],
+      senderUin: 1715311957n,
+      time: 1800000123,
+      flag: 0,
+      reserve: {
+        oriMsgType: 2,
+        messageId: 987654321n,
+        senderUid: 'u_sender',
+        receiverUid: 'self',
+      },
+    })
+    expect(elems[0]?.source?.elems.map((item) => item.text?.text)).toEqual([
+      'quoted caption',
+      '[图片]',
+    ])
+    expect(elems[1]?.text?.text).toBe('reply via http')
   })
 })

@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { create, fromBinary, toBinary, type DescMessage, type MessageInitShape } from '@bufbuild/protobuf'
 import * as pb from './generated/qqnt/packet_pb.js'
+import type { MsgElement } from './kernel-types.js'
 
 const HIGHWAY_APP_ID = 1_600_001_604
 export const HIGHWAY_BLOCK_SIZE = 1024 * 1024
@@ -147,6 +148,8 @@ export interface DirectReplySpec {
   senderUid?: string
   receiverUid?: string
   time?: number
+  /** 被引用消息的元素快照；QQ 官方 bot 网关靠它生成 msg_elements。 */
+  elems?: pb.Elem[]
 }
 
 export interface DirectFaceSpec {
@@ -1061,11 +1064,17 @@ function directReplyElement(reply: DirectReplySpec, chatType: 1 | 2): pb.Elem {
   const messageId = optionalUnsigned(reply.messageId)
   const sequence = optionalUnsigned(chatType === 2 ? reply.sequence : reply.clientSequence ?? reply.sequence)
   const senderUin = optionalUnsigned(reply.senderUin)
+  const snapshot = reply.elems ?? []
   return create(pb.ElemSchema, { source: {
     originalSequences: sequence === undefined ? [] : [Number(sequence)],
     ...(senderUin === undefined ? {} : { senderUin }),
     ...(reply.time ? { time: reply.time } : {}),
+    // 引用摘要不完整，让客户端按 seq + messageId 拉原文。
+    flag: 0,
+    ...(snapshot.length ? { elems: snapshot } : {}),
     reserve: {
+      // 2 = 引用；少了它会退化成普通 source 元素。
+      oriMsgType: 2,
       ...(messageId === undefined ? {} : { messageId }),
       ...(reply.senderUid ? { senderUid: reply.senderUid } : {}),
       ...(reply.receiverUid ? { receiverUid: reply.receiverUid } : {}),
@@ -1073,6 +1082,109 @@ function directReplyElement(reply: DirectReplySpec, chatType: 1 | 2): pb.Elem {
     },
     toUin: 0n,
   } })
+}
+
+/**
+ * 把 QQNT 解析后的被引用消息元素转成可放进 SourceMsg.elems 的 pb.Elem。
+ *
+ * QQ 官方 bot 网关只有拿到这份快照才会把消息标成 message_type=103 并下发
+ * msg_elements；只带 seq/id 时普通客户端还能按 seq 画引用，bot 侧会退化成
+ * 普通文本。QQNT 的 MsgRecord 只暴露解析后的元素，图片/视频/语音/文件拿不到
+ * 原始 protobuf 字节，这里用文本占位，保证快照非空且引用关系能建立。
+ */
+export function replySnapshotElements(elements: readonly MsgElement[] | undefined): pb.Elem[] {
+  const out: pb.Elem[] = []
+  for (const element of elements ?? []) {
+    // 不把被引用消息自身的引用再嵌进来，避免连续回复让引用链逐轮膨胀。
+    if (element.replyElement) continue
+    if (element.textElement) {
+      const text = element.textElement
+      const isAll = text.atType === 1
+      const isMember = text.atType === 2 && Boolean(text.atNtUid || (text.atUid && text.atUid !== '0'))
+      if (!text.content && !isAll && !isMember) continue
+      const uin = isMember ? optionalUnsigned(text.atUid) : undefined
+      out.push(create(pb.ElemSchema, { text: {
+        text: text.content,
+        ...(isAll
+          ? { mention: binary(pb.MentionExtraSchema, { type: 1, field5: 0 }) }
+          : isMember
+            ? { mention: binary(pb.MentionExtraSchema, {
+              type: 2,
+              ...(uin !== undefined && uin <= 0xffffffffn ? { uin: Number(uin) } : {}),
+              field5: 0,
+              ...(text.atNtUid ? { uid: text.atNtUid } : {}),
+            }) }
+            : {}),
+      } }))
+      continue
+    }
+    if (element.faceElement) {
+      if (element.faceElement.faceType === 5) {
+        const label = element.faceElement.spokeSummary || element.faceElement.vaspokeName
+          || element.faceElement.faceText || '[戳一戳]'
+        out.push(replyPlaceholder(label))
+        continue
+      }
+      out.push(directFaceElement({
+        faceId: element.faceElement.faceIndex,
+        faceType: element.faceElement.faceType,
+        packId: element.faceElement.packId,
+        stickerId: element.faceElement.stickerId,
+        sourceType: element.faceElement.sourceType,
+        stickerType: element.faceElement.stickerType,
+        resultId: element.faceElement.resultId,
+      }))
+      continue
+    }
+    if (element.marketFaceElement) {
+      const face = element.marketFaceElement
+      const emojiId = face.emojiId ?? ''
+      const faceId = /^[\da-f]+$/i.test(emojiId) && emojiId.length % 2 === 0
+        ? hex(emojiId)
+        : Buffer.from(emojiId)
+      out.push(create(pb.ElemSchema, { marketFace: {
+        name: face.faceName
+          ? (face.faceName.startsWith('[') ? face.faceName : `[${face.faceName}]`)
+          : '[表情]',
+        itemType: face.itemType, faceInfo: face.faceInfo, faceId,
+        packageId: face.emojiPackageId, subtype: face.subType,
+        key: face.key ?? '', width: face.imageWidth, height: face.imageHeight,
+        reserve: { field8: 1 },
+      } }))
+      continue
+    }
+    if (element.picElement) { out.push(replyPlaceholder('[图片]')); continue }
+    if (element.videoElement) { out.push(replyPlaceholder('[视频]')); continue }
+    if (element.pttElement) { out.push(replyPlaceholder('[语音]')); continue }
+    if (element.fileElement) { out.push(replyPlaceholder('[文件]')); continue }
+    if (element.markdownElement?.content) {
+      out.push(replyPlaceholder(element.markdownElement.content))
+      continue
+    }
+    if (element.arkElement) { out.push(replyPlaceholder('[卡片]')); continue }
+    if (element.multiForwardMsgElement) { out.push(replyPlaceholder('[聊天记录]')); continue }
+    if (element.shareLocationElement) {
+      out.push(replyPlaceholder(element.shareLocationElement.text || '[位置]'))
+      continue
+    }
+    if (element.structMsgElement || element.structLongMsgElement) {
+      out.push(replyPlaceholder('[卡片]'))
+      continue
+    }
+    if (element.giphyElement) { out.push(replyPlaceholder('[表情]')); continue }
+    if (element.walletElement) { out.push(replyPlaceholder('[红包]')); continue }
+    if (element.faceBubbleElement) {
+      out.push(replyPlaceholder(
+        element.faceBubbleElement.content || element.faceBubbleElement.faceSummary || '[表情]',
+      ))
+      continue
+    }
+  }
+  return out
+}
+
+function replyPlaceholder(text: string): pb.Elem {
+  return create(pb.ElemSchema, { text: { text } })
 }
 
 function privateFileContent(

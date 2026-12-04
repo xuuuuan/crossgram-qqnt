@@ -20,7 +20,7 @@ import { QQPacketClient, type DirectHighwayUpload, type QQPacketClientOptions } 
 import type { NativeSysFace } from './packet-addon.js'
 import {
   FLASH_TRANSFER_BLOCK_SIZE, flashTransferFormatCode, HIGHWAY_BLOCK_SIZE, type DirectMessagePart,
-  type FlashTransferFileSpec,
+  type FlashTransferFileSpec, replySnapshotElements,
   VIDEO_THUMBNAIL_BYTES,
 } from './upload-protocol.js'
 import { decodePttTo, encodePtt, MAX_VOICE_INPUT_BYTES, transcodePttFallbackTo } from './silk-audio.js'
@@ -2409,7 +2409,11 @@ export class QQKernelBridge {
       throw new Error('QQ group file messages must contain exactly one file without a caption or reply')
     }
     const protocolParts: DirectMessagePart[] = []
-    if (manifest.replyToId) protocolParts.push(await this.directReplyPart(conversation, manifest.replyToId))
+    if (manifest.replyToId || (!voice && manifest.replyToSequence)) {
+      protocolParts.push(await this.directReplyPart(
+        conversation, manifest.replyToId, manifest.replyToSequence,
+      ))
+    }
     // 图文混排消息先按槽位收集，等请求体中的媒体流按顺序读取完毕后再按 `content.order` 组装。
     const textSlots: DirectMessagePart[][] | undefined = content.order
       ? content.textParts.map(() => [])
@@ -2733,7 +2737,7 @@ export class QQKernelBridge {
       let record: MsgRecord
       try {
         const sendRequest = voicePtt
-          ? this.sendNativeVoice(conversation, voicePtt, manifest.replyToId)
+          ? this.sendNativeVoice(conversation, voicePtt, manifest.replyToId, manifest.replyToSequence)
           : groupFilePart
             ? this.packetClientForSession().publishGroupFile(peerUin, groupFilePart.upload.fileUuid)
           : this.packetClientForSession().sendDirectMessage(
@@ -2833,8 +2837,8 @@ export class QQKernelBridge {
     let preserveUntil: number | undefined
     try {
       const elements: MsgElement[] = []
-      if (manifest.replyToId) {
-        const reply = await this.directReplyPart(conversation, manifest.replyToId)
+      if (manifest.replyToId || manifest.replyToSequence) {
+        const reply = await this.directReplyPart(conversation, manifest.replyToId, manifest.replyToSequence)
         if (reply.kind !== 'reply') throw new Error('QQ device reply mapping failed')
         elements.push({
           elementType: ELEMENT_REPLY,
@@ -3113,6 +3117,7 @@ export class QQKernelBridge {
     conversation: QQConversation,
     ptt: { filePath: string, duration: number, md5?: string },
     replyToId?: string,
+    replyToSequence?: string,
   ): Promise<void> {
     const service = this.requireMsgService()
     const sendMsg = (service as { sendMsg?: unknown }).sendMsg
@@ -3166,7 +3171,7 @@ export class QQKernelBridge {
     }
     const elements: MsgElement[] = []
     if (replyToId) {
-      const reply = await this.directReplyPart(conversation, replyToId)
+      const reply = await this.directReplyPart(conversation, replyToId, replyToSequence)
       if (reply.kind !== 'reply') throw new Error('QQ voice reply mapping failed')
       elements.push({
         elementType: ELEMENT_REPLY,
@@ -7479,20 +7484,38 @@ export class QQKernelBridge {
 
   private async directReplyPart(
     conversation: QQConversation,
-    messageId: string,
+    messageId?: string,
+    sequenceHint?: string,
   ): Promise<DirectMessagePart> {
     let source: MsgRecord | undefined
-    try {
-      const result = await this.requireMsgService().getMsgsByMsgId(contact(conversation), [messageId])
-      if (result.result === 0) source = result.msgList.find((record) => record.msgId === messageId)
-    } catch (error) {
-      log('warn', `QQ reply source lookup failed message=${messageId}`, error)
+    const service = this.requireMsgService()
+    if (messageId) {
+      try {
+        const result = await service.getMsgsByMsgId(contact(conversation), [messageId])
+        if (result.result === 0) source = result.msgList.find((record) => record.msgId === messageId)
+      } catch (error) {
+        log('warn', `QQ reply source lookup failed message=${messageId}`, error)
+      }
+    }
+    // crossgram 已经知道 native seq，但本地库不一定按 msgId 存着这条目标
+    // （历史淘汰、bot 消息、multi-part 合成 id 都会让上面查不到）；再用 seq 兜底。
+    if (!source && sequenceHint && sequenceHint !== '0' && service.getMsgsBySeqAndCount) {
+      try {
+        log('info', `native API start name=getMsgsBySeqAndCount(reply-send) conversation=${conversation.id} message=${messageId ?? ''} sequence=${sequenceHint}`)
+        const result = await retryHistoryCall(() => service.getMsgsBySeqAndCount!(
+          contact(conversation), sequenceHint, conversation.chatType === CHAT_GROUP ? 8 : 1, true, true,
+        ))
+        log('info', `native API complete name=getMsgsBySeqAndCount(reply-send) conversation=${conversation.id} message=${messageId ?? ''} sequence=${sequenceHint} result=${result.result} err=${JSON.stringify(result.errMsg)} records=${result.msgList.length}`)
+        if (result.result === 0) source = selectReplySequenceTarget(result.msgList, sequenceHint)
+      } catch (error) {
+        log('warn', `QQ reply source sequence lookup failed message=${messageId ?? ''} sequence=${sequenceHint}`, error)
+      }
     }
     const config = this.requireConfig()
     return { kind: 'reply', reply: {
-      messageId,
-      sequence: source?.msgSeq,
-      clientSequence: source?.msgSeq,
+      messageId: source?.msgId ?? messageId ?? '',
+      sequence: source?.msgSeq ?? sequenceHint,
+      clientSequence: source?.msgSeq ?? sequenceHint,
       senderUin: source?.senderUin,
       senderUid: source?.senderUid,
       receiverUid: source
@@ -7501,6 +7524,7 @@ export class QQKernelBridge {
             : config.selfUid
         : undefined,
       time: validTimestamp(source?.msgTime) || undefined,
+      elems: replySnapshotElements(source?.elements),
       }, }
   }
 

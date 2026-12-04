@@ -698,11 +698,22 @@ message SourceMsgElem {
   repeated uint32 original_sequences = 1;
   uint64 sender_uin = 2;
   uint32 time = 3;
+  // 0 = 摘要不含原消息完整内容，客户端按 seq + message_id 拉原文。
+  uint32 flag = 4;
+  // 被引用消息的元素快照。QQ 官方 bot 网关靠它生成 msg_elements；
+  // 只有 seq/id 时客户端能画引用，bot 侧会退化成普通文本。
+  repeated Elem elems = 5;
+  uint32 type = 6;
+  bytes rich_msg = 7;
   SourceMsgReserve reserve = 8;
+  bytes src_msg = 9;
   uint64 to_uin = 10;
+  bytes troop_name = 11;
 }
 
 message SourceMsgReserve {
+  // 2 = 引用（0 普通文本，1 可能是富媒体引用）。
+  uint32 ori_msg_type = 2;
   uint64 message_id = 3;
   string sender_uid = 6;
   string receiver_uid = 7;
