@@ -467,18 +467,26 @@ function fixture() {
       sentBodies.push(Buffer.concat(chunks))
       return { fileUuid: spec.name, fileHash: 'file-hash', exists: true, commandId: 95 }
     })
+  let protocolSendCount = 0
   const protocolSend = vi.spyOn(QQPacketClient.prototype, 'sendDirectMessage')
     .mockImplementation(async (chatType, peerUid, peerUin, parts) => {
+      const index = ++protocolSendCount
       const elements = parts.flatMap(testProtocolElements)
       queueMicrotask(() => msgHandlers.onAddSendMsg?.({
-        ...message, chatType, peerUid, peerUin, sendStatus: 2, elements,
+        ...message,
+        msgId: index === 1 ? message.msgId : `m${index}`,
+        chatType, peerUid, peerUin, sendStatus: 2, elements,
       }))
-      return { sequence: 1n, clientSequence: 2n, sendTime: 3 }
+      return { sequence: BigInt(index), clientSequence: BigInt(index + 1), sendTime: 3 }
     })
+  let groupFilePublishCount = 0
   const groupFilePublish = vi.spyOn(QQPacketClient.prototype, 'publishGroupFile')
     .mockImplementation(async (peerUin, fileUuid) => {
+      const index = ++groupFilePublishCount
       queueMicrotask(() => msgHandlers.onAddSendMsg?.({
-        ...message, chatType: 2, peerUid: peerUin, peerUin, sendStatus: 2,
+        ...message,
+        msgId: index === 1 ? message.msgId : `group-file-${index}`,
+        chatType: 2, peerUid: peerUin, peerUin, sendStatus: 2,
         elements: [{
           elementType: 3, elementId: 'file-element', fileElement: {
             fileName: fileUuid, fileSize: '4', filePath: '', fileUuid, fileSubId: '',
@@ -1473,6 +1481,324 @@ describe('QQKernelBridge', () => {
       message: { id: 'later-other-device', outgoing: true },
     })
     expect((event.value as { message?: { originRequestId?: string } }).message?.originRequestId).toBeUndefined()
+  })
+
+  it('does not confirm a polled group sticker with the previous self text returned by getMsgsBySeqAndCount', async () => {
+    const f = fixture()
+    const directory = await mkdtemp(join(tmpdir(), 'qqnt-poll-seq-mismatch-'))
+    tempPaths.push(directory)
+    const sourcePath = join(directory, 'sticker.png')
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64',
+    )
+    const stickerMd5 = createHash('md5').update(png).digest('hex')
+    await writeFile(sourcePath, png)
+    f.recent.getRecentContactInfos.mockResolvedValue({
+      result: 0, errMsg: '', relation: [{
+        chatType: 2, peerUid: '1002974327', peerUin: '1002974327', peerName: 'Test Group',
+        remark: '', avatarUrl: '', unreadCnt: '0', msgId: 'top-msg', msgTime: '1796061880',
+        senderUid: 'self', senderUin: '10000', abstractContent: [],
+      }],
+    })
+    const nowSeconds = String(Math.floor(Date.now() / 1000))
+    const previousTextRecord: MsgRecord = {
+      ...f.message,
+      chatType: 2, peerUid: '1002974327', peerUin: '1002974327', peerName: 'Test Group',
+      msgId: '7718688378148548678', msgSeq: '2698073', msgTime: nowSeconds,
+      sendType: 1, senderUid: 'self', senderUin: '10000', sendStatus: 2,
+      elements: [{ elementType: 1, elementId: 't1', textElement: { content: '突然想转起来打一把' } }],
+    }
+    const realStickerRecord: MsgRecord = {
+      ...f.message,
+      chatType: 2, peerUid: '1002974327', peerUin: '1002974327', peerName: 'Test Group',
+      msgId: '7718688387502956639', msgSeq: '2698074', msgTime: nowSeconds,
+      sendType: 1, senderUid: 'self', senderUin: '10000', sendStatus: 2,
+      elements: [{
+        elementType: 2, elementId: 'p1', picElement: {
+          fileName: 'sticker.png', fileSize: String(png.length), picWidth: 1, picHeight: 1,
+          md5HexStr: stickerMd5, fileUuid: 'sticker-2698074-uuid', fileSubId: '', picSubType: 1,
+        },
+      }],
+    }
+    f.protocolSend.mockImplementationOnce(async () => {
+      queueMicrotask(() => void f.emitMessages([previousTextRecord]))
+      return { sequence: 2698073n, clientSequence: 0n, sendTime: Number(nowSeconds) }
+    })
+    f.imageUpload.mockResolvedValueOnce({
+      fileUuid: 'sticker-2698074-uuid', ipv4s: [], msgInfo: Buffer.from('msg-info'), msgInfoBodies: [],
+    })
+    f.protocolSend.mockResolvedValueOnce({ sequence: 2698074n, clientSequence: 0n, sendTime: Number(nowSeconds) })
+    let pollSawStaleSeq!: () => void
+    const stalePollDone = new Promise<void>((resolve) => { pollSawStaleSeq = resolve })
+    f.msg.getMsgsBySeqAndCount.mockImplementation(async () => ({
+      result: 0, errMsg: '', msgList: [previousTextRecord],
+    }))
+    f.msg.getLatestDbMsgs.mockImplementation(async () => {
+      pollSawStaleSeq()
+      return { result: 0, errMsg: '', msgList: [previousTextRecord] }
+    })
+
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: directory })
+    try {
+      await bridge.getDialogs()
+      const subscription = bridge.subscribe()
+      const iterator = subscription[Symbol.asyncIterator]()
+
+      const firstSent = await bridge.send({
+        conversationId: '1002974327', text: '突然想转起来打一把', originRequestId: 'origin-text-2698073',
+      }, Readable.from([]))
+      expect(firstSent).toMatchObject({
+        id: '7718688378148548678', msgSeq: '2698073', originRequestId: 'origin-text-2698073',
+      })
+      const firstEvent = await iterator.next()
+      expect(firstEvent.value).toMatchObject({
+        type: 'message',
+        message: { id: '7718688378148548678', originRequestId: 'origin-text-2698073' },
+      })
+
+      const secondPromise = bridge.send({
+        conversationId: '1002974327',
+        originRequestId: 'origin-sticker-2698074',
+        sticker: {
+          kind: 'favorite', resId: 'fav-2698074', path: sourcePath, name: 'sticker.png',
+          width: 1, height: 1, animated: false,
+        },
+      }, Readable.from([]))
+      let settledEarly = false
+      void secondPromise.then(() => { settledEarly = true })
+
+      // 复现线上竞态：300ms 轮询窗口已触发，getMsgsBySeqAndCount(2698074) 倒序返回了上一条文本 2698073。
+      await stalePollDone
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(settledEarly).toBe(false)
+
+      // 稍后真正的表情 onRecvMsg 到达，应准确确认到 2698074 且不覆盖前一条文本。
+      await f.emitMessages([realStickerRecord])
+      const secondSent = await secondPromise
+      const secondEvent = await iterator.next()
+      bridge.unsubscribe(subscription)
+
+      expect(secondSent).toMatchObject({
+        id: '7718688387502956639', msgSeq: '2698074', originRequestId: 'origin-sticker-2698074',
+      })
+      expect(secondEvent.value).toMatchObject({
+        type: 'message',
+        message: { id: '7718688387502956639', originRequestId: 'origin-sticker-2698074' },
+      })
+    } finally {
+      bridge.detach()
+    }
+  })
+
+  it('rejects stale seq and already-claimed msgId in getLatestDbMsgs when sending identical text back-to-back', async () => {
+    const f = fixture()
+    f.recent.getRecentContactInfos.mockResolvedValue({
+      result: 0, errMsg: '', relation: [{
+        chatType: 2, peerUid: '1002974327', peerUin: '1002974327', peerName: 'Test Group',
+        remark: '', avatarUrl: '', unreadCnt: '0', msgId: 'top-msg', msgTime: '1796061880',
+        senderUid: 'self', senderUin: '10000', abstractContent: [],
+      }],
+    })
+    const nowSeconds = String(Math.floor(Date.now() / 1000))
+    const firstRecord: MsgRecord = {
+      ...f.message,
+      chatType: 2, peerUid: '1002974327', peerUin: '1002974327', peerName: 'Test Group',
+      msgId: 'same-text-3001', msgSeq: '3001', msgTime: nowSeconds,
+      sendType: 1, senderUid: 'self', senderUin: '10000', sendStatus: 2,
+      elements: [{ elementType: 1, elementId: 't1', textElement: { content: '哈哈' } }],
+    }
+    const secondRecord: MsgRecord = {
+      ...firstRecord, msgId: 'same-text-3002', msgSeq: '3002',
+    }
+    f.protocolSend.mockImplementationOnce(async () => {
+      queueMicrotask(() => void f.emitMessages([firstRecord]))
+      return { sequence: 3001n, clientSequence: 0n, sendTime: Number(nowSeconds) }
+    })
+    f.protocolSend.mockResolvedValueOnce({ sequence: 3002n, clientSequence: 0n, sendTime: Number(nowSeconds) })
+    f.msg.getMsgsBySeqAndCount.mockResolvedValue({
+      result: 0, errMsg: '', msgList: [firstRecord],
+    })
+    f.msg.getLatestDbMsgs
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [firstRecord] })
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [secondRecord, firstRecord] })
+
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+    try {
+      await bridge.getDialogs()
+      const firstSent = await bridge.send({
+        conversationId: '1002974327', text: '哈哈', originRequestId: 'origin-same-1',
+      }, Readable.from([]))
+      expect(firstSent).toMatchObject({ id: 'same-text-3001', originRequestId: 'origin-same-1' })
+
+      const secondSent = await bridge.send({
+        conversationId: '1002974327', text: '哈哈', originRequestId: 'origin-same-2',
+      }, Readable.from([]))
+      expect(secondSent).toMatchObject({
+        id: 'same-text-3002', msgSeq: '3002', originRequestId: 'origin-same-2',
+      })
+      expect(f.msg.getLatestDbMsgs).toHaveBeenCalledTimes(2)
+    } finally {
+      bridge.detach()
+    }
+  })
+
+  it('skips stale private seq and confirms C2C multiline text with inline qq-face via sequence polling', async () => {
+    const f = fixture()
+    const nowSeconds = String(Math.floor(Date.now() / 1000))
+    const olderPrivateRecord: MsgRecord = {
+      ...f.message,
+      msgId: 'c2c-198', msgSeq: '198', msgTime: nowSeconds,
+      elements: [{ elementType: 1, elementId: 't1', textElement: { content: 'line1\rline2' } }],
+    }
+    const targetPrivateRecord: MsgRecord = {
+      ...f.message,
+      msgId: 'c2c-199', msgSeq: '199', msgTime: nowSeconds,
+      elements: [
+        { elementType: 1, elementId: 't1', textElement: { content: 'line1\rline2 ' } },
+        { elementType: 6, elementId: 'f1', faceElement: { faceIndex: 14, faceType: 1, faceText: '/微笑' } },
+      ],
+    }
+    f.protocolSend.mockResolvedValueOnce({ sequence: 0n, clientSequence: 199n, sendTime: Number(nowSeconds) })
+    f.msg.getMsgsBySeqAndCount
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [olderPrivateRecord] })
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [targetPrivateRecord] })
+    f.msg.getLatestDbMsgs.mockResolvedValue({ result: 0, errMsg: '', msgList: [olderPrivateRecord] })
+
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+    try {
+      const sent = await bridge.send({
+        conversationId: 'uid-1715311957',
+        originRequestId: 'origin-c2c-199',
+        textParts: [{
+          text: 'line1\nline2 [微笑]',
+          entities: [{ type: 'qq-face', offset: 12, length: 4, faceId: '14', faceType: 1 }],
+        }],
+      }, Readable.from([]))
+      expect(sent).toMatchObject({ id: 'c2c-199', msgSeq: '199', originRequestId: 'origin-c2c-199' })
+      expect(f.msg.getMsgsBySeqAndCount).toHaveBeenCalledTimes(2)
+    } finally {
+      bridge.detach()
+    }
+  })
+
+  it('does not let a delayed onRecvMsg for a poll-confirmed send hijack a newer pending send', async () => {
+    const f = fixture()
+    f.recent.getRecentContactInfos.mockResolvedValue({
+      result: 0, errMsg: '', relation: [{
+        chatType: 2, peerUid: '1002974327', peerUin: '1002974327', peerName: 'Test Group',
+        remark: '', avatarUrl: '', unreadCnt: '0', msgId: 'top-msg', msgTime: '1796061880',
+        senderUid: 'self', senderUin: '10000', abstractContent: [],
+      }],
+    })
+    const nowSeconds = String(Math.floor(Date.now() / 1000))
+    const firstRecord: MsgRecord = {
+      ...f.message,
+      chatType: 2, peerUid: '1002974327', peerUin: '1002974327', peerName: 'Test Group',
+      msgId: 'poll-confirmed-4001', msgSeq: '4001', msgTime: nowSeconds,
+      sendType: 1, senderUid: 'self', senderUin: '10000', sendStatus: 2,
+      elements: [{ elementType: 1, elementId: 't1', textElement: { content: 'ping' } }],
+    }
+    const secondRecord: MsgRecord = {
+      ...firstRecord, msgId: 'live-confirmed-4002', msgSeq: '4002',
+    }
+    f.protocolSend.mockResolvedValueOnce({ sequence: 4001n, clientSequence: 0n, sendTime: Number(nowSeconds) })
+    f.msg.getMsgsBySeqAndCount.mockResolvedValueOnce({
+      result: 0, errMsg: '', msgList: [firstRecord],
+    })
+    let releaseSecondSend!: (value: { sequence: bigint, clientSequence: bigint, sendTime: number }) => void
+    const secondSendStarted = new Promise<void>((resolve) => {
+      f.protocolSend.mockImplementationOnce(() => {
+        resolve()
+        return new Promise((done) => { releaseSecondSend = done })
+      })
+    })
+
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+    try {
+      await bridge.getDialogs()
+      const subscription = bridge.subscribe()
+      const iterator = subscription[Symbol.asyncIterator]()
+
+      // 第一条发送经由轮询抢先确认，此时它的 onRecvMsg 尚未到达。
+      const firstSent = await bridge.send({
+        conversationId: '1002974327', text: 'ping', originRequestId: 'origin-4001',
+      }, Readable.from([]))
+      expect(firstSent).toMatchObject({ id: 'poll-confirmed-4001', originRequestId: 'origin-4001' })
+
+      // 第二条同文本发送启动，尚未拿到 PbSendMsg sequence。
+      const secondPromise = bridge.send({
+        conversationId: '1002974327', text: 'ping', originRequestId: 'origin-4002',
+      }, Readable.from([]))
+      await secondSendStarted
+
+      let secondSettledEarly = false
+      void secondPromise.then(() => { secondSettledEarly = true })
+
+      // 此时第一条消息的 onRecvMsg 迟到到达，必须保留 origin-4001 且绝不能抢占第二条发送。
+      await f.emitMessages([firstRecord])
+      const delayedFirstEvent = await iterator.next()
+      expect(delayedFirstEvent.value).toMatchObject({
+        type: 'message',
+        message: { id: 'poll-confirmed-4001', originRequestId: 'origin-4001' },
+      })
+      await Promise.resolve()
+      expect(secondSettledEarly).toBe(false)
+
+      releaseSecondSend({ sequence: 4002n, clientSequence: 0n, sendTime: Number(nowSeconds) })
+      await f.emitMessages([secondRecord])
+      const secondSent = await secondPromise
+      const secondEvent = await iterator.next()
+      bridge.unsubscribe(subscription)
+
+      expect(secondSent).toMatchObject({ id: 'live-confirmed-4002', originRequestId: 'origin-4002' })
+      expect(secondEvent.value).toMatchObject({
+        type: 'message',
+        message: { id: 'live-confirmed-4002', originRequestId: 'origin-4002' },
+      })
+    } finally {
+      bridge.detach()
+    }
+  })
+
+  it('excludes already-claimed msgIds during poll confirmation even when no sequence hint exists', async () => {
+    const f = fixture()
+    const nowSeconds = String(Math.floor(Date.now() / 1000))
+    const firstDeviceRecord: MsgRecord = {
+      ...f.message,
+      msgId: 'dev-1', msgSeq: '10', chatType: 8, peerUid: 'device-peer', peerUin: '', peerName: '我的设备',
+      msgTime: nowSeconds, sendType: 1, senderUid: 'self', senderUin: '10000', sendStatus: 2,
+      elements: [{ elementType: 1, elementId: 'd1', textElement: { content: 'ping' } }],
+    }
+    const secondDeviceRecord: MsgRecord = {
+      ...firstDeviceRecord, msgId: 'dev-2', msgSeq: '11',
+    }
+    f.msg.sendMsg.mockResolvedValue({ result: 0, errMsg: '' })
+    f.msg.getLatestDbMsgs
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [firstDeviceRecord] })
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [firstDeviceRecord] })
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [secondDeviceRecord, firstDeviceRecord] })
+
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+    try {
+      const firstSent = await bridge.send({
+        conversationId: 'device:8:device-peer', text: 'ping', originRequestId: 'origin-dev-1',
+      }, Readable.from([]))
+      expect(firstSent).toMatchObject({ id: 'dev-1', originRequestId: 'origin-dev-1' })
+
+      const secondSent = await bridge.send({
+        conversationId: 'device:8:device-peer', text: 'ping', originRequestId: 'origin-dev-2',
+      }, Readable.from([]))
+      expect(secondSent).toMatchObject({ id: 'dev-2', originRequestId: 'origin-dev-2' })
+      expect(f.msg.getLatestDbMsgs).toHaveBeenCalledTimes(3)
+    } finally {
+      bridge.detach()
+    }
   })
 
   it('loads the authoritative self profile before exposing the account and keeps it stable', async () => {
@@ -11952,6 +12278,138 @@ describe('QQBridgeServer', () => {
     } finally {
       await new Promise<void>((resolve) => cdnServer.close(() => resolve()))
       await new Promise<void>((resolve) => highwayServer.close(() => resolve()))
+    }
+  })
+
+  it('keeps distinct confirmed msgIds and origins over HTTP + WebSocket when sequence poll sees the previous text message first', async () => {
+    const f = fixture()
+    const directory = await mkdtemp(join(tmpdir(), 'qqnt-http-poll-seq-'))
+    tempPaths.push(directory)
+    const sourcePath = join(directory, 'fav.png')
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+      'base64',
+    )
+    const stickerMd5 = createHash('md5').update(png).digest('hex')
+    await writeFile(sourcePath, png)
+    f.recent.getRecentContactInfos.mockResolvedValue({
+      result: 0, errMsg: '', relation: [{
+        chatType: 2, peerUid: '1002974327', peerUin: '1002974327', peerName: 'Test Group',
+        remark: '', avatarUrl: '', unreadCnt: '0', msgId: 'top-msg', msgTime: '1796061880',
+        senderUid: 'self', senderUin: '10000', abstractContent: [],
+      }],
+    })
+    const nowSeconds = String(Math.floor(Date.now() / 1000))
+    const textRecord: MsgRecord = {
+      ...f.message,
+      chatType: 2, peerUid: '1002974327', peerUin: '1002974327', peerName: 'Test Group',
+      msgId: '7718688378148548678', msgSeq: '2698073', msgTime: nowSeconds,
+      sendType: 1, senderUid: 'self', senderUin: '10000', sendStatus: 2,
+      elements: [{ elementType: 1, elementId: 't1', textElement: { content: '突然想转起来打一把' } }],
+    }
+    const stickerRecord: MsgRecord = {
+      ...f.message,
+      chatType: 2, peerUid: '1002974327', peerUin: '1002974327', peerName: 'Test Group',
+      msgId: '7718688387502956639', msgSeq: '2698074', msgTime: nowSeconds,
+      sendType: 1, senderUid: 'self', senderUin: '10000', sendStatus: 2,
+      elements: [{
+        elementType: 2, elementId: 'p1', picElement: {
+          fileName: 'fav.png', fileSize: String(png.length), picWidth: 1, picHeight: 1,
+          md5HexStr: stickerMd5, fileUuid: 'http-fav-2698074', fileSubId: '', picSubType: 1,
+        },
+      }],
+    }
+    f.protocolSend.mockImplementationOnce(async () => {
+      queueMicrotask(() => void f.emitMessages([textRecord]))
+      return { sequence: 2698073n, clientSequence: 0n, sendTime: Number(nowSeconds) }
+    })
+    f.imageUpload.mockResolvedValueOnce({
+      fileUuid: 'http-fav-2698074', ipv4s: [], msgInfo: Buffer.from('msg-info'), msgInfoBodies: [],
+    })
+    f.protocolSend.mockResolvedValueOnce({ sequence: 2698074n, clientSequence: 0n, sendTime: Number(nowSeconds) })
+    let pollAttempted!: () => void
+    const pollSeen = new Promise<void>((resolve) => { pollAttempted = resolve })
+    f.msg.getMsgsBySeqAndCount.mockResolvedValue({ result: 0, errMsg: '', msgList: [textRecord] })
+    f.msg.getLatestDbMsgs.mockImplementation(async () => {
+      pollAttempted()
+      return { result: 0, errMsg: '', msgList: [textRecord] }
+    })
+
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: directory })
+    await bridge.getDialogs()
+    server = new QQBridgeServer(bridge, { port: 0 })
+    await server.start()
+    const base = `http://127.0.0.1:${server.address().port}/v1`
+    const socket = new WebSocket(`${base.replace('http:', 'ws:')}/events/ws`)
+    await once(socket, 'open')
+
+    const receiveFrame = () => new Promise<{
+      event: { type: string, message?: { id: string, msgSeq?: string, originRequestId?: string } }
+    }>((resolve) => {
+      socket.once('message', (raw) => resolve(JSON.parse(raw.toString())))
+    })
+
+    try {
+      const firstFramePromise = receiveFrame()
+      const textResp = await fetch(`${base}/messages`, {
+        method: 'POST',
+        headers: {
+          'x-qqnt-manifest': Buffer.from(JSON.stringify({
+            conversationId: '1002974327',
+            text: '突然想转起来打一把',
+            originRequestId: 'http-text-2698073',
+          })).toString('base64url'),
+        },
+        body: new Uint8Array(),
+      })
+      expect(textResp.status).toBe(200)
+      await expect(textResp.json()).resolves.toMatchObject({
+        id: '7718688378148548678', msgSeq: '2698073', originRequestId: 'http-text-2698073',
+      })
+      const firstFrame = await firstFramePromise
+      expect(firstFrame.event).toMatchObject({
+        type: 'message',
+        message: { id: '7718688378148548678', originRequestId: 'http-text-2698073' },
+      })
+
+      const secondFramePromise = receiveFrame()
+      const stickerRespPromise = fetch(`${base}/messages`, {
+        method: 'POST',
+        headers: {
+          'x-qqnt-manifest': Buffer.from(JSON.stringify({
+            conversationId: '1002974327',
+            originRequestId: 'http-sticker-2698074',
+            sticker: {
+              kind: 'favorite', resId: 'http-fav-2698074', path: sourcePath, name: 'fav.png',
+              width: 1, height: 1, animated: false,
+            },
+          })).toString('base64url'),
+        },
+        body: new Uint8Array(),
+      })
+      let httpResolvedEarly = false
+      void stickerRespPromise.then(() => { httpResolvedEarly = true })
+
+      await pollSeen
+      await new Promise((resolve) => setTimeout(resolve, 30))
+      expect(httpResolvedEarly).toBe(false)
+
+      await f.emitMessages([stickerRecord])
+      const stickerResp = await stickerRespPromise
+      expect(stickerResp.status).toBe(200)
+      await expect(stickerResp.json()).resolves.toMatchObject({
+        id: '7718688387502956639', msgSeq: '2698074', originRequestId: 'http-sticker-2698074',
+      })
+      const secondFrame = await secondFramePromise
+      expect(secondFrame.event).toMatchObject({
+        type: 'message',
+        message: { id: '7718688387502956639', originRequestId: 'http-sticker-2698074' },
+      })
+    } finally {
+      socket.close()
+      await once(socket, 'close')
+      bridge.detach()
     }
   })
 })

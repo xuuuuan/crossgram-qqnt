@@ -470,6 +470,8 @@ export class QQKernelBridge {
   private readonly pendingAcceptances = new Map<string, ReturnType<typeof deferred<void>>>()
   private readonly pendingMinimumStatuses = new Map<string, number>()
   private readonly messageOrigins = new Map<string, string>()
+  /** 已被本进程某次发送认领过的 msgId，防止轮询或延迟回包把旧消息误配给新发送。 */
+  private readonly claimedSendMessageIds = new Set<string>()
   private readonly robotUids = new Set<string>()
   private robotUinRanges: Array<{ min: bigint, max: bigint }> = []
   private readonly resolvedReplyTargets = new Map<string, string>()
@@ -945,6 +947,7 @@ export class QQKernelBridge {
     this.pendingMinimumStatuses.clear()
     this.pendingForwards.splice(0)
     this.pendingUnassigned.splice(0)
+    this.claimedSendMessageIds.clear()
     for (const pending of this.pendingReactions.values()) pending.reject(new Error('QQNT session detached'))
     this.pendingReactions.clear()
     this.pendingReactionDesired.clear()
@@ -2831,7 +2834,7 @@ export class QQKernelBridge {
         ? protocolParts.find((part) => part.kind === 'file')
         : undefined
       const expected: PendingSendExpectation = {
-        expectedText: text,
+        ...buildPendingTextExpectation(content),
         expectedMediaName: content.media[0]?.kind === 'voice' ? undefined : content.media[0]?.name,
         expectedMediaKind: manifest.sticker ? 'sticker' : content.media[0]?.kind,
         // 群文件重名时 QQ 会把落地的名字改成 `名字.1`，回包再按名字就永远对不上；
@@ -2841,7 +2844,7 @@ export class QQKernelBridge {
         expectedSticker,
       }
       const pendingEntry: typeof this.pendingUnassigned[number] = {
-        conversationId: conversation.id,
+        conversationId: conversationId(conversation.chatType, conversation.peerUid),
         pending,
         accepted,
         minimumStatus,
@@ -2893,7 +2896,9 @@ export class QQKernelBridge {
           minimumStatus,
           pollController.signal,
           expectedSequence,
+          pendingEntry,
         ).then((found) => {
+          this.rememberClaimedSendMessage(found.msgId)
           this.rememberMessageOrigin(found.msgId, manifest.originRequestId)
           return found
         })
@@ -2901,6 +2906,7 @@ export class QQKernelBridge {
           pending.promise,
           confirmationPoll,
         ]), this.sendTimeoutMs, `QQ did not confirm message ${id}`)
+        this.rememberClaimedSendMessage(record.msgId)
         this.rememberMessageOrigin(record.msgId, manifest.originRequestId)
       } finally {
         pollController.abort()
@@ -3192,19 +3198,20 @@ export class QQKernelBridge {
     const accepted = deferred<void>()
     const minimumStatus = content.media.length || manifest.sticker ? 2 : 1
     const expected: PendingSendExpectation = {
-      expectedText: text,
+      expectedText: text !== undefined ? normalizeLineBreaks(text) : undefined,
       expectedMediaName: content.media[0]?.kind === 'voice' ? undefined : content.media[0]?.name,
       expectedMediaKind: manifest.sticker ? 'sticker' : content.media[0]?.kind,
     }
-    this.pendingUnassigned.push({
-      conversationId: conversation.id,
+    const pendingEntry: typeof this.pendingUnassigned[number] = {
+      conversationId: conversationId(conversation.chatType, conversation.peerUid),
       pending,
       accepted,
       minimumStatus,
       startedAt,
       ...expected,
       originRequestId: manifest.originRequestId,
-    })
+    }
+    this.pendingUnassigned.push(pendingEntry)
     const pollController = new AbortController()
     try {
       const result = await service.sendMsg(
@@ -3222,11 +3229,15 @@ export class QQKernelBridge {
           startedAt,
           minimumStatus,
           pollController.signal,
+          undefined,
+          pendingEntry,
         ).then((found) => {
+          this.rememberClaimedSendMessage(found.msgId)
           this.rememberMessageOrigin(found.msgId, manifest.originRequestId)
           return found
         }),
       ]), this.sendTimeoutMs, 'QQ did not confirm device message')
+      this.rememberClaimedSendMessage(record.msgId)
       this.rememberMessageOrigin(record.msgId, manifest.originRequestId)
       return this.mapMessagePrepared(record)
     } finally {
@@ -3457,7 +3468,7 @@ export class QQKernelBridge {
     const api = merged ? 'multiForwardMsg' : 'forwardMsg'
     log('info', `native API start name=${api} from=${source.id} to=${destination.id} messages=${ids.join(',')}`)
     const pendingForward = {
-      conversationId: destination.id,
+      conversationId: conversationId(destination.chatType, destination.peerUid),
       startedAt,
       merged,
       expectedCount: merged ? 1 : ids.length,
@@ -3495,7 +3506,10 @@ export class QQKernelBridge {
       const messages = await this.waitForForwardedMessages(
         destination, before, merged ? 1 : ids.length, startedAt, merged,
       )
-      for (const message of messages) this.rememberMessageOrigin(message.id, originRequestId)
+      for (const message of messages) {
+        this.rememberClaimedSendMessage(message.id)
+        this.rememberMessageOrigin(message.id, originRequestId)
+      }
       log('info', `native API complete name=${api} from=${source.id} to=${destination.id} result=${result.result} messages=${messages.map((item) => item.id).join(',')} err=${JSON.stringify(result.errMsg)}`)
       return messages.map((message) => ({ ...message, originRequestId: originRequestId ?? message.originRequestId }))
     } finally {
@@ -6109,38 +6123,42 @@ export class QQKernelBridge {
       if (pending && record.sendStatus === 0) {
         logMessageEvent()
         this.pendingMessages.delete(record.msgId)
+        this.rememberClaimedSendMessage(record.msgId)
         pending.reject(new Error(`QQ send failed: ${record.msgId}`))
       } else if (pending
         && record.sendStatus >= (this.pendingMinimumStatuses.get(record.msgId) ?? 1)
         && record.msgId !== '0') {
         logMessageEvent()
         this.pendingMessages.delete(record.msgId)
+        this.rememberClaimedSendMessage(record.msgId)
         pending.resolve(record)
       } else if (record.msgId !== '0') {
         const id = conversationId(record.chatType, record.peerUid)
         let index = this.pendingUnassigned.findIndex((item) => item.assignedMessageId === record.msgId)
-        if (index < 0 && outgoing && record.sendStatus >= 2 && record.msgSeq && record.msgSeq !== '0') {
+        const canClaimUnassigned = !isGrayTipRecord(record) && !this.claimedSendMessageIds.has(record.msgId)
+        if (index < 0 && canClaimUnassigned && outgoing && record.sendStatus >= 2 && record.msgSeq && record.msgSeq !== '0') {
           index = this.pendingUnassigned.findIndex((item) =>
             !item.assignedMessageId
             && item.conversationId === id
-            && item.expectedSequence === record.msgSeq)
+            && item.expectedSequence === record.msgSeq
+            && matchesPendingMedia(record, item))
         }
-        if (index < 0 && outgoing) index = this.pendingUnassigned.findIndex((item) =>
+        if (index < 0 && canClaimUnassigned && outgoing) index = this.pendingUnassigned.findIndex((item) =>
           !item.assignedMessageId
           && item.conversationId === id
           && Number(record.msgTime) >= item.startedAt - 2
           && matchesPendingSequence(record, item)
-          && (!item.expectedText || recordTextContent(record) === item.expectedText)
+          && matchesPendingText(record, item)
           && matchesPendingMedia(record, item))
         // 图片和表情在首次 `onAddSendMsg` 时可能尚未包含媒体元素，按会话顺序认领最早的待确认发送。
-        if (index < 0 && outgoing && source === 'onAddSendMsg' && record.sendStatus >= 1) {
+        if (index < 0 && canClaimUnassigned && outgoing && source === 'onAddSendMsg' && record.sendStatus >= 1) {
           index = this.pendingUnassigned.findIndex((item) =>
             !item.assignedMessageId
             && item.conversationId === id
             && matchesPendingSequence(record, item))
         }
         // 发送失败回调可能不含媒体元素，同样关联到同会话最早的待确认请求以立即报错返回。
-        if (index < 0 && outgoing && record.sendStatus === 0) {
+        if (index < 0 && canClaimUnassigned && outgoing && record.sendStatus === 0) {
           index = this.pendingUnassigned.findIndex((item) =>
             !item.assignedMessageId
             && item.conversationId === id
@@ -6153,8 +6171,10 @@ export class QQKernelBridge {
         }
         if (index >= 0 && record.sendStatus >= 1) this.pendingUnassigned[index].accepted.resolve()
         if (index >= 0 && record.sendStatus === 0) {
+          this.rememberClaimedSendMessage(record.msgId)
           this.pendingUnassigned.splice(index, 1)[0].pending.reject(new Error('QQ send failed'))
         } else if (index >= 0 && record.sendStatus >= this.pendingUnassigned[index].minimumStatus) {
+          this.rememberClaimedSendMessage(record.msgId)
           this.pendingUnassigned.splice(index, 1)[0].pending.resolve(record)
         }
       }
@@ -6169,6 +6189,7 @@ export class QQKernelBridge {
         : undefined
       if (pendingForward) {
         pendingForward.messageIds.add(record.msgId)
+        this.rememberClaimedSendMessage(record.msgId)
         this.rememberMessageOrigin(record.msgId, pendingForward.originRequestId)
         message = await this.mapMessagePrepared(record)
       }
@@ -6512,9 +6533,10 @@ export class QQKernelBridge {
     minimumStatus: number,
     signal: AbortSignal,
     sequenceHint?: string,
+    owner?: typeof this.pendingUnassigned[number],
   ): Promise<MsgRecord> {
     // 部分群聊不触发最终发送完成回调：纯文本在 kSending(1) 即接受，含媒体时需等待至 kSuccess(2)。
-    await new Promise((resolve) => setTimeout(resolve, 300))
+    await sleepWithAbort(300, signal)
     const service = this.requireMsgService()
     while (true) {
       if (signal.aborted) throw signal.reason ?? new Error('send confirmation polling aborted')
@@ -6529,10 +6551,27 @@ export class QQKernelBridge {
           log('error', `send sequence confirmation failed conversation=${conversation.id} seq=${sequenceHint}`, error)
           return { result: -1, errMsg: '', msgList: [] as MsgRecord[] }
         })
+        if (signal.aborted) throw signal.reason ?? new Error('send confirmation polling aborted')
+        // `getMsgsBySeqAndCount(..., seq, 1, true, true)` 按 `msgSeq <= seq` 倒序取 1 条；
+        // 新消息尚未入库时会返回上一条历史消息，必须严格校验精确 seq、内容与未认领状态。
         const found = hinted.msgList.find((record) =>
-          record.senderUid === this.config?.selfUid || SEND_FROM_SELF.has(record.sendType))
-        if (found?.sendStatus === 0) throw new Error(`QQ send failed: ${found.msgId}`)
-        if (found && found.sendStatus >= minimumStatus) return found
+          record.msgId !== '0'
+          && record.msgSeq === sequenceHint
+          && !isGrayTipRecord(record)
+          && !this.isSendMessageClaimedByOther(record.msgId, owner)
+          && (record.senderUid === this.config?.selfUid || SEND_FROM_SELF.has(record.sendType))
+          && (record.sendStatus === 0 || (
+            matchesPendingText(record, expected)
+            && matchesPendingMedia(record, expected)
+          )))
+        if (found?.sendStatus === 0) {
+          this.rememberClaimedSendMessage(found.msgId)
+          throw new Error(`QQ send failed: ${found.msgId}`)
+        }
+        if (found && found.sendStatus >= minimumStatus) {
+          this.rememberClaimedSendMessage(found.msgId)
+          return found
+        }
       }
       const response = await withTimeout(
         Promise.resolve().then(() => service.getLatestDbMsgs
@@ -6540,18 +6579,31 @@ export class QQKernelBridge {
           : service.getMsgs(contact(conversation), '0', 20, true)),
         2_000,
         'QQ history confirmation timed out',
-        ).catch((error) => {
-          log('error', `send confirmation poll failed conversation=${conversation.id}`, error)
-          return { result: -1, errMsg: '', msgList: [] as MsgRecord[] }
-        })
+      ).catch((error) => {
+        log('error', `send confirmation poll failed conversation=${conversation.id}`, error)
+        return { result: -1, errMsg: '', msgList: [] as MsgRecord[] }
+      })
+      if (signal.aborted) throw signal.reason ?? new Error('send confirmation polling aborted')
       const found = response.msgList.find((record) =>
-        Number(record.msgTime) >= startedAt - 2
+        record.msgId !== '0'
+        && Number(record.msgTime) >= startedAt - 2
+        && !isGrayTipRecord(record)
+        && !this.isSendMessageClaimedByOther(record.msgId, owner)
         && (record.senderUid === this.config?.selfUid || SEND_FROM_SELF.has(record.sendType))
-        && (expected.expectedText === undefined || recordTextContent(record) === expected.expectedText)
-        && matchesPendingMedia(record, expected))
-      if (found?.sendStatus === 0) throw new Error(`QQ send failed: ${found.msgId}`)
-      if (found && found.sendStatus >= minimumStatus) return found
-      await new Promise((resolve) => setTimeout(resolve, 500))
+        && matchesPendingSequence(record, { expectedSequence: sequenceHint })
+        && (record.sendStatus === 0 || (
+          matchesPendingText(record, expected)
+          && matchesPendingMedia(record, expected)
+        )))
+      if (found?.sendStatus === 0) {
+        this.rememberClaimedSendMessage(found.msgId)
+        throw new Error(`QQ send failed: ${found.msgId}`)
+      }
+      if (found && found.sendStatus >= minimumStatus) {
+        this.rememberClaimedSendMessage(found.msgId)
+        return found
+      }
+      await sleepWithAbort(500, signal)
     }
   }
 
@@ -7724,6 +7776,26 @@ export class QQKernelBridge {
       if (!oldest) break
       this.messageOrigins.delete(oldest)
     }
+  }
+
+  private rememberClaimedSendMessage(messageId: string): void {
+    if (!messageId || messageId === '0') return
+    this.claimedSendMessageIds.delete(messageId)
+    this.claimedSendMessageIds.add(messageId)
+    while (this.claimedSendMessageIds.size > 1024) {
+      const oldest = this.claimedSendMessageIds.values().next().value as string | undefined
+      if (!oldest) break
+      this.claimedSendMessageIds.delete(oldest)
+    }
+  }
+
+  private isSendMessageClaimedByOther(
+    messageId: string,
+    owner?: typeof this.pendingUnassigned[number],
+  ): boolean {
+    if (!messageId || messageId === '0') return false
+    if (this.claimedSendMessageIds.has(messageId)) return true
+    return this.pendingUnassigned.some((item) => item !== owner && item.assignedMessageId === messageId)
   }
 
   /** 读取群公告列表：QQ 通过 `onGroupBulletinChange` 回调下发，这里转成等待中的 Promise。 */
@@ -10009,14 +10081,89 @@ type PendingStickerExpectation =
   | { kind: 'market', packageId: number, emojiId: string }
   | { kind: 'favorite', md5?: string, fileUuid?: string }
 
-/** 一条待确认发送的内容期望：文本、媒体种类/名字/UUID/MD5、或表情包精确身份。 */
+/** 一条待确认发送的内容期望：文本、内联系统表情、媒体种类/名字/UUID/MD5、或表情包精确身份。 */
 interface PendingSendExpectation {
   expectedText?: string
+  expectedPlainText?: string
+  expectedFaceIds?: number[]
   expectedMediaKind?: 'image' | 'video' | 'file' | 'voice' | 'sticker'
   expectedMediaName?: string
   expectedFileUuid?: string
   expectedMediaMd5?: string
   expectedSticker?: PendingStickerExpectation
+}
+
+function normalizeLineBreaks(value: string): string {
+  return value.replace(/\r\n?/g, '\n')
+}
+
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function buildPendingTextExpectation(
+  content: SendBody,
+): Pick<PendingSendExpectation, 'expectedText' | 'expectedPlainText' | 'expectedFaceIds'> {
+  const text = sendBodyText(content)
+  if (text === undefined) return {}
+  let hasInlineFace = false
+  let plainText = ''
+  const faceIds: number[] = []
+  for (const part of content.textParts) {
+    const entities = (part.entities ?? [])
+      .filter((entity) => entity.offset >= 0 && entity.length > 0
+        && entity.offset + entity.length <= part.text.length)
+      .sort((left, right) => left.offset - right.offset)
+    let offset = 0
+    for (const entity of entities) {
+      if (entity.offset < offset) continue
+      if (entity.offset > offset) plainText += part.text.slice(offset, entity.offset)
+      const slice = part.text.slice(entity.offset, entity.offset + entity.length)
+      if (entity.type === 'qq-face') {
+        const faceIndex = Number(entity.faceId)
+        if (Number.isInteger(faceIndex) && faceIndex >= 0) {
+          hasInlineFace = true
+          faceIds.push(faceIndex)
+        } else {
+          plainText += slice
+        }
+      } else {
+        plainText += slice
+      }
+      offset = entity.offset + entity.length
+    }
+    if (offset < part.text.length) plainText += part.text.slice(offset)
+  }
+  if (hasInlineFace) {
+    return { expectedPlainText: normalizeLineBreaks(plainText), expectedFaceIds: faceIds }
+  }
+  return { expectedText: normalizeLineBreaks(text) }
+}
+
+function matchesPendingText(record: MsgRecord, expected: PendingSendExpectation): boolean {
+  if (expected.expectedFaceIds) {
+    const actualPlainText = normalizeLineBreaks(
+      (record.elements ?? []).map((element) => element.textElement?.content ?? '').join(''),
+    )
+    if (actualPlainText !== (expected.expectedPlainText ?? '')) return false
+    const actualFaceIds = (record.elements ?? []).flatMap((element) =>
+      element.faceElement ? [element.faceElement.faceIndex] : [])
+    return actualFaceIds.length === expected.expectedFaceIds.length
+      && expected.expectedFaceIds.every((faceId, index) => actualFaceIds[index] === faceId)
+  }
+  if (expected.expectedText === undefined) return true
+  return normalizeLineBreaks(recordTextContent(record)) === expected.expectedText
 }
 
 function matchesPendingSequence(
@@ -10026,7 +10173,7 @@ function matchesPendingSequence(
   if (!item.expectedSequence) return true
   // `onAddSendMsg` 在 sendStatus=1 时可能携带上一条群消息的 msgSeq，待 sendStatus >= 2 才可信。
   if (record.sendStatus < 2) return true
-  if (record.chatType !== CHAT_GROUP) return true
+  if (record.chatType !== CHAT_GROUP && record.chatType !== CHAT_C2C) return true
   if (!record.msgSeq || !/^[1-9]\d*$/.test(record.msgSeq)) return true
   return record.msgSeq === item.expectedSequence
 }
