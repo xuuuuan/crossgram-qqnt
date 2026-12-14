@@ -291,6 +291,69 @@ describe('QQPacketClient', () => {
     ])
   })
 
+  it('resolves merged-forward offline files with fileSubId and business ID 3 through 0xe37_1200', async () => {
+    const f = fixture()
+    const fileUuid = '0123456789abcdef0123456789abcdef_11111111-2222-3333-4444-555555555555'
+    const fileSubId = 'D6EA-synthetic-offline-file-sub-id-token'
+    const rebased: QQMediaLocator = {
+      messageId: 'mf-file', elementId: 'mf-elem', chatType: 1, peerUid: 'friend-uid',
+      kind: 'file', fileName: 'slides.pptx', fileUuid, fileSubId, fileBizId: 3,
+    }
+    const unrebased: QQMediaLocator = {
+      ...rebased, chatType: 2, peerUid: '284840486',
+    }
+    const md5Fallback: QQMediaLocator = {
+      messageId: 'md5-file', elementId: 'md5-elem', chatType: 1, peerUid: 'friend-uid',
+      kind: 'file', fileName: 'notes.pdf', fileUuid: 'offline-md5-uuid', md5: '0123456789abcdef0123456789abcdef',
+    }
+    const bothHashes: QQMediaLocator = {
+      messageId: 'both-file', elementId: 'both-elem', chatType: 1, peerUid: 'friend-uid',
+      kind: 'file', fileName: 'poster.pdf', fileUuid: 'offline-both-uuid',
+      file10MMd5: 'fedcba9876543210fedcba9876543210', fileSubId: 'D6EA-sub-id',
+    }
+    const groupWithSubId: QQMediaLocator = {
+      messageId: 'group-file', elementId: 'group-elem', chatType: 2, peerUid: '1002974327',
+      kind: 'file', fileName: 'slides.pptx', fileUuid: '/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      fileSubId, fileBizId: 102,
+    }
+
+    // 未重定基（仍带占位群号与 chatType=2，但 fileBizId=3）与重定基后的请求共用同一离线文件直链缓存。
+    await expect(f.client.getMediaDirectUrl(unrebased, 'self-uid')).resolves.toMatchObject({
+      url: 'http://cdn.qq.example/private-file?token=fresh',
+    })
+    await expect(f.client.getMediaDirectUrl(rebased, 'self-uid')).resolves.toMatchObject({
+      url: 'http://cdn.qq.example/private-file?token=fresh',
+    })
+    await expect(f.client.getMediaDirectUrl(md5Fallback, 'self-uid')).resolves.toMatchObject({
+      url: 'http://cdn.qq.example/private-file?token=fresh',
+    })
+    await expect(f.client.getMediaDirectUrl(bothHashes, 'self-uid')).resolves.toMatchObject({
+      url: 'http://cdn.qq.example/private-file?token=fresh',
+    })
+    await expect(f.client.getMediaDirectUrl(groupWithSubId, 'self-uid')).resolves.toMatchObject({
+      url: 'https://cdn.qq.example/group-file?token=fresh',
+    })
+
+    expect(f.addon.encodePrivateFileDownloadRequest).toHaveBeenCalledTimes(3)
+    expect(f.addon.encodePrivateFileDownloadRequest).toHaveBeenNthCalledWith(1, 'self-uid', fileUuid, fileSubId)
+    expect(f.addon.encodePrivateFileDownloadRequest).toHaveBeenNthCalledWith(
+      2, 'self-uid', 'offline-md5-uuid', '0123456789abcdef0123456789abcdef',
+    )
+    expect(f.addon.encodePrivateFileDownloadRequest).toHaveBeenNthCalledWith(
+      3, 'self-uid', 'offline-both-uuid', 'fedcba9876543210fedcba9876543210',
+    )
+    expect(f.addon.encodeGroupFileDownloadRequest).toHaveBeenCalledOnce()
+    expect(f.addon.encodeGroupFileDownloadRequest).toHaveBeenCalledWith(
+      '1002974327', '/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+    )
+    expect(f.send.mock.calls.map(([command]) => command)).toEqual([
+      'OidbSvcTrpcTcp.0xe37_1200',
+      'OidbSvcTrpcTcp.0xe37_1200',
+      'OidbSvcTrpcTcp.0xe37_1200',
+      'OidbSvcTrpcTcp.0x6d6_2',
+    ])
+  })
+
   it('fails closed when a remote file has no direct-link identity', async () => {
     const f = fixture()
     await expect(f.client.getMediaDirectUrl({

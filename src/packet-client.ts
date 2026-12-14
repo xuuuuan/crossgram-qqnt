@@ -530,9 +530,14 @@ export class QQPacketClient {
       return url ? { url, expiresAt: this.cache?.expiresAt ?? this.now() } : undefined
     }
     if (!locator.fileUuid) return
+    const offlineFile = locator.videoCodecFormat === undefined && isOfflineFileLocator(locator)
+    const fileHash = offlineFile ? privateFileDownloadHash(locator) : undefined
     const key = JSON.stringify([
-      locator.chatType, locator.peerUid, locator.fileUuid,
-      locator.videoCodecFormat === undefined ? 'file' : 'video', locator.file10MMd5 ?? '',
+      offlineFile ? 1 : locator.chatType,
+      offlineFile ? '' : locator.peerUid,
+      locator.fileUuid,
+      locator.videoCodecFormat === undefined ? (offlineFile ? 'private-file' : 'group-file') : 'video',
+      fileHash ?? '',
     ])
     const cached = this.directUrls.get(key)
     if (cached && this.now() < cached.expiresAt) return cached
@@ -556,12 +561,13 @@ export class QQPacketClient {
       if (locator.videoCodecFormat !== undefined) {
         request = addon.encodeVideoDownloadRequest(locator.chatType, locator.peerUid, selfUid, locator.fileUuid!)
         decode = addon.decodeVideoDownloadResponse.bind(addon)
-      } else if (locator.chatType === 2) {
+      } else if (!isOfflineFileLocator(locator)) {
         request = addon.encodeGroupFileDownloadRequest(locator.peerUid, locator.fileUuid!)
         decode = addon.decodeGroupFileDownloadResponse.bind(addon)
       } else {
-        if (!locator.file10MMd5) throw new Error('private QQ file locator has no 10 MiB MD5')
-        request = addon.encodePrivateFileDownloadRequest(selfUid, locator.fileUuid!, locator.file10MMd5)
+        const fileHash = privateFileDownloadHash(locator)
+        if (!fileHash) throw new Error('private QQ file locator has no 10 MiB MD5 or file sub-ID')
+        request = addon.encodePrivateFileDownloadRequest(selfUid, locator.fileUuid!, fileHash)
         decode = addon.decodePrivateFileDownloadResponse.bind(addon)
       }
       const result = decode(await this.sendPacket(addon, request))
@@ -705,6 +711,19 @@ export class QQPacketClient {
     this.located = true
     log('info', `QQNT packet hook installed module=${location.moduleBase} profile=${location.profile} timeDateStamp=0x${location.timeDateStamp.toString(16)} sizeOfImage=0x${location.sizeOfImage.toString(16)} anchorRva=0x${location.anchorRva.toString(16)} xrefRva=0x${location.xrefRva.toString(16)} functionRva=0x${location.functionRva.toString(16)} converterRva=0x${location.converterRva.toString(16)} responseRva=0x${location.responseRva.toString(16)}`)
   }
+}
+
+const OFFLINE_FILE_BUSINESS_ID = 3
+
+function isOfflineFileLocator(locator: QQMediaLocator): boolean {
+  // 离线/私聊文件走 0xe37_1200（businessId = 3）；合并转发里的离线文件在未重定基时
+  // 仍带 chatType = 2 与占位群号，但 fileBizId 为 3，不应误走 0x6d6_2 群文件接口。
+  return locator.chatType !== 2 || locator.fileBizId === OFFLINE_FILE_BUSINESS_ID
+}
+
+function privateFileDownloadHash(locator: QQMediaLocator): string | undefined {
+  // 常规私聊文件带 file10MMd5；合并转发内的离线文件缺少 file10MMd5，但带有 fileSubId（fileIdCrcMedia）。
+  return locator.file10MMd5?.trim() || locator.fileSubId?.trim() || locator.md5?.trim() || undefined
 }
 
 function httpUrl(value: string): string | undefined {

@@ -11657,6 +11657,93 @@ describe('QQBridgeServer', () => {
     }
   })
 
+  it('serves a direct URL for a merged-forward offline file with fileSubId and no file10MMd5', async () => {
+    const originalPlatform = process.platform
+    Object.defineProperty(process, 'platform', { configurable: true, value: 'win32' })
+    try {
+      const f = fixture()
+      const fileUuid = '0123456789abcdef0123456789abcdef_11111111-2222-3333-4444-555555555555'
+      const fileSubId = 'D6EA-synthetic-offline-file-sub-id-token'
+      f.msg.getMultiMsg.mockResolvedValueOnce({
+        result: 0,
+        errMsg: '',
+        msgList: [{
+          ...f.message,
+          msgId: 'archived-offline-msg',
+          chatType: 2,
+          peerUid: '284840486',
+          elements: [{
+            elementType: 3,
+            elementId: 'archived-offline-elem',
+            fileElement: {
+              fileName: 'slides.pptx',
+              fileSize: '6519272',
+              filePath: '',
+              fileUuid,
+              fileSubId,
+              fileBizId: 3,
+              fileMd5: '',
+              fileSha: '',
+              fileSha3: '',
+              file10MMd5: '',
+            },
+          }],
+        }],
+      })
+      const sendPacket = vi.fn(async () => ({ rspbuffer: Buffer.from('private-file-response') }))
+      Object.assign(f.msg, { sendSsoCmdReqByContend: sendPacket })
+      const addon = packetAddonFixture()
+      addon.encodePrivateFileDownloadRequest = vi.fn(() => ({
+        command: 'OidbSvcTrpcTcp.0xe37_1200', payload: Buffer.from('private-file-request'),
+      }))
+      addon.decodePrivateFileDownloadResponse = vi.fn(() => ({
+        url: 'http://cdn.qq.example/qqdownloadftnv5?rkey=fresh&isthumb=0', ttlSeconds: 300, createdAt: 0,
+      }))
+      const bridge = new QQKernelBridge({ packetClient: { addon, now: () => 1_800_000_000_000 } })
+      bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+      await bridge.getDialogs()
+      server = new QQBridgeServer(bridge, { port: 0 })
+      await server.start()
+
+      const base = `http://127.0.0.1:${server.address().port}`
+      const bundleResponse = await fetch(`${base}/v1/messages/multi-forward`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ conversationId: 'uid-1715311957', rootMessageId: 'merged-root-offline' }),
+      })
+      expect(bundleResponse.status).toBe(200)
+      const bundleBody = await bundleResponse.json() as {
+        messages: Array<{ parts: Array<{ type: string, media?: { locator: Record<string, unknown> } }> }>
+      }
+      const rawLocator = bundleBody.messages[0]!.parts[0]!.media!.locator
+      expect(rawLocator).toMatchObject({
+        chatType: 2, peerUid: '284840486', fileUuid, fileSubId, fileBizId: 3,
+      })
+
+      const rebasedResponse = await fetch(`${base}/v1/files/direct-url`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ...rawLocator, chatType: 1, peerUid: 'uid-1715311957' }),
+      })
+      expect(rebasedResponse.status).toBe(200)
+      await expect(rebasedResponse.json()).resolves.toEqual({
+        url: 'http://cdn.qq.example/qqdownloadftnv5?rkey=fresh&isthumb=0',
+        expiresAt: 1_800_000_270_000,
+      })
+
+      const unrebasedResponse = await fetch(`${base}/v1/files/direct-url`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(rawLocator),
+      })
+      expect(unrebasedResponse.status).toBe(200)
+      expect(addon.encodePrivateFileDownloadRequest).toHaveBeenCalledOnce()
+      expect(addon.encodePrivateFileDownloadRequest).toHaveBeenCalledWith('self', fileUuid, fileSubId)
+      expect(addon.encodeGroupFileDownloadRequest).not.toHaveBeenCalled()
+      expect(sendPacket).toHaveBeenCalledOnce()
+      expect(sendPacket).toHaveBeenCalledWith('OidbSvcTrpcTcp.0xe37_1200', Buffer.from('private-file-request'))
+    } finally {
+      Object.defineProperty(process, 'platform', { configurable: true, value: originalPlatform })
+    }
+  })
+
   it('exposes native requests through the dedicated HTTP contract', async () => {
     const f = fixture()
     f.buddy.getBuddyReq.mockResolvedValue({ buddyReqs: [
