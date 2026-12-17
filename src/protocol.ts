@@ -1,5 +1,5 @@
 /** HTTP 协议版本号，仅在新增能力时递增，供 `platform-qqnt` 按版本协商兼容。 */
-export const PROTOCOL_VERSION = 36
+export const PROTOCOL_VERSION = 37
 
 /** 本地 Unix socket PCM 音频流协议，帧头为 1 字节类型 + 4 字节大端长度。 */
 export const PCM_MEDIA_PROTOCOL_VERSION = 1
@@ -337,6 +337,52 @@ export interface QQTextPart {
   >
 }
 
+export interface QQUnreadMentions {
+  count: number
+  messageSequences?: string[]
+}
+
+export interface QQDraft {
+  text: string
+  replyToSeq?: string
+  date: number
+}
+
+export interface QQFolder {
+  id: string
+  title: string
+  memberIds: string[]
+  order: number
+  system?: boolean
+}
+
+export interface QQConversationStatePatch {
+  groupMsgMask?: number
+  muted?: boolean
+  pinned?: boolean
+  pinnedAt?: number
+  unreadMark?: boolean
+  unreadCount?: number
+  unreadMentions?: QQUnreadMentions
+  draft?: QQDraft | null
+  firstUnread?: { msgSeq: string, msgTime: string } | null
+}
+
+export interface QQConversationStateUpdate {
+  groupMsgMask?: number
+  muted?: boolean
+  pinned?: boolean
+  unreadMark?: boolean
+  draft?: { text: string, replyToSeq?: string } | null
+}
+
+export interface QQMarkReadResult {
+  ok: true
+  unreadCount?: number
+  readMessageId?: string
+  firstUnread?: { msgSeq: string, msgTime: string } | null
+}
+
 export interface QQConversation {
   id: string
   kind: 'direct' | 'group'
@@ -351,7 +397,15 @@ export interface QQConversation {
   selfRole?: 'owner' | 'administrator' | 'member'
   /** 原生 GroupMsgMask 值。 */
   groupMsgMask?: number
+  /** 私聊免打扰状态。 */
+  muted?: boolean
+  pinned?: boolean
+  /** 置顶时间戳（秒）。 */
+  pinnedAt?: number
+  unreadMark?: boolean
   unreadCount?: number
+  unreadMentions?: QQUnreadMentions
+  draft?: QQDraft | null
   lastMessage?: QQMessage
   firstUnread?: { msgSeq: string, msgTime: string }
   /** 首条未读消息之前的最后一条已读消息。 */
@@ -420,8 +474,38 @@ export interface QQVoiceTranscriptEvent {
 export interface QQReadEvent {
   type: 'read'
   conversation: QQConversation
-  upToMessageId: string
+  upToMessageId?: string
+  nativeSequence?: string
   unreadCount: number
+  unreadMentions?: QQUnreadMentions
+  clearMentions?: boolean
+  clearUnreadMark?: boolean
+  timestamp: number
+}
+
+export interface QQConversationStateEvent {
+  type: 'conversation-state'
+  conversation: QQConversation
+  patch: QQConversationStatePatch
+  timestamp: number
+}
+
+export interface QQFoldersSnapshotEvent {
+  type: 'folders-snapshot'
+  folders: QQFolder[]
+  timestamp: number
+}
+
+export interface QQBlockEvent {
+  type: 'block'
+  userId: string
+  blocked: boolean
+  timestamp: number
+}
+
+export interface QQFavoriteStickersChangedEvent {
+  type: 'favorite-stickers-changed'
+  packId?: string
   timestamp: number
 }
 
@@ -441,6 +525,10 @@ export type QQEvent =
   | QQCallSignalEvent
   | QQVoiceTranscriptEvent
   | QQReadEvent
+  | QQConversationStateEvent
+  | QQFoldersSnapshotEvent
+  | QQBlockEvent
+  | QQFavoriteStickersChangedEvent
 
 export interface QQReactionDefinition {
   key: string

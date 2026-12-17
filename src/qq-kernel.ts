@@ -26,12 +26,12 @@ import {
 import { decodePttTo, encodePtt, MAX_VOICE_INPUT_BYTES, transcodePttFallbackTo } from './silk-audio.js'
 import {
   GroupMsgMask,
-  type BuddyRequest, type CustomEmotionData, type DoubtBuddyReqChange, type DoubtBuddyRequest, type EmojiLikesUserInfo, type FileTransNotifyInfo, type GroupFileListResult, type GroupMsgMaskInfo, type GroupNotify, type GroupProfileInfo,
+  type BuddyRequest, type ContactMsgBoxInfo, type CustomEmotionData, type DoubtBuddyReqChange, type DoubtBuddyRequest, type EmojiLikesUserInfo, type FileTransNotifyInfo, type GroupFileListResult, type GroupMsgMaskInfo, type GroupNotify, type GroupProfileInfo,
   type InitSessionConfig, type KernelAVSDKService, type KernelGroupService, type KernelModule, type KernelSession, type MarketStickerPackInfo, type MemberInfo, type MsgElement,
-  type MsgRecord, type ProfileSimpleInfo, type RecentContactInfo, type UserProfileDetail,
+  type MsgRecord, type NativeFriendGroup, type NativeUnreadCountEntry, type ProfileSimpleInfo, type RecentContactInfo, type UserProfileDetail,
 } from './kernel-types.js'
 import {
-  conversationId, parseConversationId, type HistoryPage, type HistoryQuery, type MemberPage, type QQCallSignalEvent, type QQCard, type QQConversation, type QQEvent, type QQGroupFilePage, type QQMedia, type QQMediaLocator, type QQMediaUploadPlan, type QQMessage, type QQMultiForwardLocator, type QQReactionActorPage, type QQReactionContext, type QQReactionDefinition, type QQReactionState,
+  conversationId, parseConversationId, type HistoryPage, type HistoryQuery, type MemberPage, type QQCallSignalEvent, type QQCard, type QQConversation, type QQConversationStatePatch, type QQConversationStateUpdate, type QQDraft, type QQEvent, type QQFolder, type QQGroupFilePage, type QQMarkReadResult, type QQMedia, type QQMediaLocator, type QQMediaUploadPlan, type QQMessage, type QQMultiForwardLocator, type QQReactionActorPage, type QQReactionContext, type QQReactionDefinition, type QQReactionState, type QQUnreadMentions,
   type QQFlashTransferManifest, type QQFlashTransferResult, type QQPokeResult, type QQRequest, type QQRequestKind, type QQRequestPage, type QQRequestStatus, type QQSendMediaSpec, type QQServiceMember, type QQSticker, type QQStickerPack, type QQStickerPackSummary, type QQStickerReference, type QQTextPart, type SendManifest,
   type QQGroupInvite, type QQLocation,
 } from './protocol.js'
@@ -139,6 +139,9 @@ const AVSDK_ACCEPT_INVITE_BYTES = Buffer.from(AVSDK_ACCEPT_INVITE, 'ascii')
 const AVSDK_REFUSE_INVITE_BYTES = Buffer.from(AVSDK_REFUSE_INVITE, 'ascii')
 const AVSDK_LOG_OUT_BYTES = Buffer.from(AVSDK_LOG_OUT, 'ascii')
 const FAVORITE_STICKER_PACK_ID = 'qq-favorites'
+const FAVORITE_STICKER_POLL_INTERVAL_MS = 5 * 60_000
+const FAVORITE_STICKER_EVENT_DEBOUNCE_MS = 1_000
+const LOCAL_READ_ECHO_FALLBACK_MS = 10_000
 type StickerImageMimeType = 'image/gif' | 'image/apng' | 'image/png' | 'image/jpeg' | 'image/webp' | 'image/bmp'
 type FavoriteStickerMetadata = {
   width: number
@@ -521,7 +524,14 @@ export class QQKernelBridge {
   private unreadBatchState = ''
   private unreadBatchPromise?: Promise<void>
   private readonly unackedIncomingMessages = new Map<string, string>()
-  private readonly localMarkReadSuppressed = new Map<string, { messageId: string, expiresAt: number }>()
+  private readonly localLastReadSeq = new Map<string, { messageId?: string, seq?: string, at: number }>()
+  private readonly blockedUids = new Set<string>()
+  private readonly buddyMeta = new Map<string, { muted?: boolean, pinned?: boolean, pinnedAt?: number, blocked?: boolean }>()
+  private friendFolders: QQFolder[] = []
+  private readonly pendingBuddyListUpdates = new Set<() => void>()
+  private lastFavoriteDigest?: string
+  private favoritePollTimer?: NodeJS.Timeout
+  private favoriteCheckTimer?: NodeJS.Timeout
   private listenerId?: string
   private buddyListenerId?: string
   private profileListenerId?: string
@@ -821,7 +831,12 @@ export class QQKernelBridge {
     this.unreadBatchState = ''
     this.unreadBatchPromise = undefined
     this.unackedIncomingMessages.clear()
-    this.localMarkReadSuppressed.clear()
+    this.localLastReadSeq.clear()
+    this.blockedUids.clear()
+    this.buddyMeta.clear()
+    this.friendFolders = []
+    this.resolveBuddyListUpdates()
+    this.lastFavoriteDigest = undefined
     this.messages.clear()
     this.messageOrigins.clear()
     this.reactionDefinitions = []
@@ -868,6 +883,7 @@ export class QQKernelBridge {
     })
     try {
       this.registerListeners()
+      this.startFavoriteStickerPoll()
       log('info', `bridge attach complete selfUin=${config.selfUin}`)
       void this.initializePlatformData()
     } catch (error) {
@@ -885,9 +901,14 @@ export class QQKernelBridge {
     this.callSignalState = undefined
     if (this.listenerRetry) clearTimeout(this.listenerRetry)
     if (this.avsdkListenerRetry) clearTimeout(this.avsdkListenerRetry)
+    if (this.favoritePollTimer) clearInterval(this.favoritePollTimer)
+    if (this.favoriteCheckTimer) clearTimeout(this.favoriteCheckTimer)
     this.listenerRetry = undefined
     this.avsdkListenerRetry = undefined
+    this.favoritePollTimer = undefined
+    this.favoriteCheckTimer = undefined
     this.resolveRecentListUpdates()
+    this.resolveBuddyListUpdates()
     this.resolveRequestUpdates()
     this.requests.clear()
     this.requestResolutionFlights.clear()
@@ -1641,54 +1662,123 @@ export class QQKernelBridge {
     return message
   }
 
-  async markRead(conversation: QQConversation, messageId: string): Promise<void> {
+  async markRead(
+    conversation: QQConversation,
+    target: string | { messageId?: string, markAll?: boolean },
+  ): Promise<QQMarkReadResult> {
     const service = this.requireMsgService()
-    if (!service.setSpecificMsgReadAndReport) {
-      throw new Error('QQNT does not expose setSpecificMsgReadAndReport')
+    const messageId = typeof target === 'string' ? target : target.messageId
+    const markAll = typeof target === 'string' ? false : Boolean(target.markAll || !messageId)
+    const knownSeq = messageId ? this.findCachedMessageSeq(conversation.id, messageId) : undefined
+    const echoEntry = { messageId: markAll ? '__ALL__' : messageId, seq: knownSeq, at: Date.now() }
+    this.localLastReadSeq.set(conversation.id, echoEntry)
+
+    const clearEcho = () => {
+      if (this.localLastReadSeq.get(conversation.id) === echoEntry) {
+        this.localLastReadSeq.delete(conversation.id)
+      }
     }
-    // 提前登记本地已读抑制，避免 QQNT 随后回推的 recentContact(unreadCnt=0) 被误判为外部 QQ 端已读。
-    this.localMarkReadSuppressed.set(conversation.id, {
-      messageId,
-      expiresAt: Date.now() + 15_000,
-    })
-    log('info', `native API start name=setSpecificMsgReadAndReport conversation=${conversation.id} message=${messageId}`)
+
     let result: { result: number, errMsg: string }
-    try {
-      result = await withTimeout(
-        service.setSpecificMsgReadAndReport(contact(conversation), messageId),
-        5_000,
-        'QQ mark-read request timed out',
-      )
-    } catch (error) {
-      if (this.localMarkReadSuppressed.get(conversation.id)?.messageId === messageId) {
-        this.localMarkReadSuppressed.delete(conversation.id)
+    const peer = contact(conversation)
+    const fallbackMessageId = messageId ?? this.contacts.get(conversation.id)?.lastMessage?.id ?? this.recentTopMessages.get(conversation.id)?.id
+    if (markAll && service.setMsgRead) {
+      log('info', `native API start name=setMsgRead conversation=${conversation.id}`)
+      try {
+        result = await withTimeout(service.setMsgRead(peer), 5_000, 'QQ mark-read request timed out')
+      } catch (error) {
+        clearEcho()
+        throw error
       }
-      throw error
-    }
-    const idempotentMissing = result.result === 4 && /Data Not Existed/i.test(result.errMsg)
-    if (!idempotentMissing && result.result !== 0) {
-      if (this.localMarkReadSuppressed.get(conversation.id)?.messageId === messageId) {
-        this.localMarkReadSuppressed.delete(conversation.id)
+      if (result.result !== 0) {
+        clearEcho()
+        throw new Error(`setMsgRead: ${result.errMsg} (${result.result})`)
       }
-      throw new Error(`setSpecificMsgReadAndReport: ${result.errMsg} (${result.result})`)
+      log('info', `native API complete name=setMsgRead conversation=${conversation.id}`)
+    } else {
+      if (!service.setSpecificMsgReadAndReport) {
+        clearEcho()
+        throw new Error('QQNT does not expose setSpecificMsgReadAndReport')
+      }
+      if (!fallbackMessageId) {
+        clearEcho()
+        return { ok: true, unreadCount: 0, firstUnread: null }
+      }
+      log('info', `native API start name=setSpecificMsgReadAndReport conversation=${conversation.id} message=${fallbackMessageId}`)
+      try {
+        result = await withTimeout(
+          service.setSpecificMsgReadAndReport(peer, fallbackMessageId),
+          5_000,
+          'QQ mark-read request timed out',
+        )
+      } catch (error) {
+        clearEcho()
+        throw error
+      }
+      const idempotentMissing = result.result === 4 && /Data Not Existed/i.test(result.errMsg)
+      if (!idempotentMissing && result.result !== 0) {
+        clearEcho()
+        throw new Error(`setSpecificMsgReadAndReport: ${result.errMsg} (${result.result})`)
+      }
+      if (idempotentMissing) {
+        log('info', `native API idempotent name=setSpecificMsgReadAndReport conversation=${conversation.id} message=${fallbackMessageId} result=${result.result} err=${JSON.stringify(result.errMsg)}`)
+      } else {
+        log('info', `native API complete name=setSpecificMsgReadAndReport conversation=${conversation.id} message=${fallbackMessageId}`)
+      }
     }
-    this.unackedIncomingMessages.delete(conversation.id)
+
     const current = this.contacts.get(conversation.id)
-    if (current && (current.unreadCount ?? 0) > 0) {
-      this.mergeConversation({
-        ...current,
-        unreadCount: 0,
-        firstUnread: undefined,
-        readInboxMaxMessage: undefined,
-      })
-    }
+    const latestId = current?.lastMessage?.id ?? this.recentTopMessages.get(conversation.id)?.id
+    const isFullRead = markAll || !fallbackMessageId || !latestId || fallbackMessageId === latestId
     this.unreadBatchState = ''
     this.unreadBatchPromise = undefined
-    if (idempotentMissing) {
-      log('info', `native API idempotent name=setSpecificMsgReadAndReport conversation=${conversation.id} message=${messageId} result=${result.result} err=${JSON.stringify(result.errMsg)}`)
-      return
+    if (isFullRead) {
+      this.unackedIncomingMessages.delete(conversation.id)
+      if (current && ((current.unreadCount ?? 0) > 0 || current.unreadMark || (current.unreadMentions?.count ?? 0) > 0)) {
+        this.mergeConversation({
+          ...current,
+          unreadCount: 0,
+          unreadMark: false,
+          unreadMentions: { count: 0 },
+          firstUnread: undefined,
+          readInboxMaxMessage: undefined,
+        })
+      }
+      return { ok: true, unreadCount: 0, readMessageId: fallbackMessageId, firstUnread: null }
     }
-    log('info', `native API complete name=setSpecificMsgReadAndReport conversation=${conversation.id} message=${messageId}`)
+
+    // 部分已读：不直接把未读数清零，向 QQNT 查询最新消息盒子未读数与首条未读位点。
+    if (service.getABatchOfContactMsgBoxInfo) {
+      try {
+        const box = await withTimeout(
+          service.getABatchOfContactMsgBoxInfo([peer]),
+          1_500,
+          'QQ partial mark-read refresh timed out',
+        )
+        const info = box.result === 0
+          ? box.contactMsgBoxInfos.find((entry) => entry.contact.chatType === peer.chatType && entry.contact.peerUid === peer.peerUid)
+          : undefined
+        if (info) {
+          const unreadCount = Number(info.unreadCnt) || 0
+          const marker = info.firstUnreadMsgInfo
+          const firstUnread = unreadCount > 0 && marker?.msgSeq && marker.msgSeq !== '0' ? marker : undefined
+          if (current) {
+            this.mergeConversation({
+              ...current,
+              unreadCount,
+              unreadMark: false,
+              firstUnread,
+              readInboxMaxMessage: unreadCount > 0 ? current.readInboxMaxMessage : undefined,
+            })
+          }
+          if (unreadCount === 0) this.unackedIncomingMessages.delete(conversation.id)
+          return { ok: true, unreadCount, readMessageId: fallbackMessageId, firstUnread: firstUnread ?? null }
+        }
+      } catch (error) {
+        log('warn', `partial mark-read unread refresh failed conversation=${conversation.id}`, error)
+      }
+    }
+    return { ok: true, unreadCount: current?.unreadCount, readMessageId: fallbackMessageId, firstUnread: current?.firstUnread ?? null }
   }
 
   async setGroupMsgMask(groupCode: string, mask: GroupMsgMask): Promise<void> {
@@ -1701,7 +1791,128 @@ export class QQKernelBridge {
     if (result.result !== 0) {
       throw new Error(`setGroupMsgMask: ${result.errMsg} (${result.result})`)
     }
-    this.updateGroupMsgMask(groupCode, mask)
+    this.updateGroupMsgMask(groupCode, mask, false)
+  }
+
+  async updateConversationState(id: string, patch: QQConversationStateUpdate): Promise<QQConversation> {
+    const conversation = this.getConversation(id)
+    const peer = contact(conversation)
+    const updates: Partial<QQConversation> = {}
+
+    if (patch.groupMsgMask !== undefined) {
+      if (conversation.chatType !== CHAT_GROUP) {
+        throw new Error('groupMsgMask is only supported for group conversations')
+      }
+      await this.setGroupMsgMask(conversation.peerUin || conversation.peerUid, patch.groupMsgMask as GroupMsgMask)
+      updates.groupMsgMask = patch.groupMsgMask
+    }
+
+    if (patch.muted !== undefined) {
+      if (conversation.chatType !== CHAT_C2C) {
+        throw new Error('muted is only supported for direct conversations; use groupMsgMask for groups')
+      }
+      const buddyService = this.requireBuddyService()
+      if (!buddyService.setMsgNotify) throw new Error('QQNT does not expose setMsgNotify')
+      const result = await buddyService.setMsgNotify(conversation.peerUid, patch.muted)
+      if (result && typeof result.result === 'number' && result.result !== 0) {
+        throw new Error(`setMsgNotify: ${result.errMsg} (${result.result})`)
+      }
+      const prevMeta = this.buddyMeta.get(conversation.peerUid) ?? {}
+      this.buddyMeta.set(conversation.peerUid, { ...prevMeta, muted: patch.muted })
+      updates.muted = patch.muted
+    }
+
+    if (patch.pinned !== undefined) {
+      const recentService = this.recentService ?? this.requireSession().getRecentContactService()
+      let handled = false
+      if (recentService?.setContactListTop) {
+        const result = await recentService.setContactListTop(patch.pinned, [{
+          chatType: conversation.chatType,
+          uin: conversation.peerUin || '',
+          uid: conversation.peerUid,
+          groupCode: conversation.chatType === CHAT_GROUP ? (conversation.peerUin || conversation.peerUid) : '',
+        }])
+        if (result && typeof result.result === 'number' && result.result !== 0) {
+          throw new Error(`setContactListTop: ${result.errMsg} (${result.result})`)
+        }
+        handled = true
+      } else if (conversation.chatType === CHAT_GROUP && this.requireGroupService().setTop) {
+        const result = await this.requireGroupService().setTop!(conversation.peerUin || conversation.peerUid, patch.pinned)
+        if (result && typeof result.result === 'number' && result.result !== 0) {
+          throw new Error(`group.setTop: ${result.errMsg} (${result.result})`)
+        }
+        handled = true
+      } else if (conversation.chatType === CHAT_C2C && this.requireBuddyService().setTop) {
+        const result = await this.requireBuddyService().setTop!(conversation.peerUid, patch.pinned)
+        if (result && typeof result.result === 'number' && result.result !== 0) {
+          throw new Error(`buddy.setTop: ${result.errMsg} (${result.result})`)
+        }
+        handled = true
+      }
+      if (!handled) throw new Error('QQNT does not expose pin/top API for this conversation')
+      updates.pinned = patch.pinned
+      updates.pinnedAt = patch.pinned ? Math.floor(Date.now() / 1000) : 0
+    }
+
+    if (patch.unreadMark !== undefined) {
+      const msgService = this.requireMsgService()
+      if (!msgService.setMarkUnreadFlag) throw new Error('QQNT does not expose setMarkUnreadFlag')
+      const result = await msgService.setMarkUnreadFlag(peer, patch.unreadMark)
+      if (result && typeof result === 'object' && typeof result.result === 'number' && result.result !== 0) {
+        throw new Error(`setMarkUnreadFlag: ${result.errMsg} (${result.result})`)
+      }
+      updates.unreadMark = patch.unreadMark
+    }
+
+    if (patch.draft !== undefined) {
+      const msgService = this.requireMsgService()
+      if (patch.draft === null || !patch.draft.text) {
+        if (!msgService.deleteDraft) throw new Error('QQNT does not expose deleteDraft')
+        const result = await msgService.deleteDraft(peer)
+        if (result && typeof result.result === 'number' && result.result !== 0) {
+          throw new Error(`deleteDraft: ${result.errMsg} (${result.result})`)
+        }
+        updates.draft = null
+      } else {
+        if (!msgService.setDraft) throw new Error('QQNT does not expose setDraft')
+        const elements: MsgElement[] = []
+        if (patch.draft.replyToSeq) {
+          elements.push({
+            elementType: 7,
+            elementId: '',
+            replyElement: {
+              replayMsgId: '0',
+              replayMsgSeq: patch.draft.replyToSeq,
+              sourceMsgTextElems: [],
+              replyMsgRevokeType: 0,
+              sourceMsgIsIncPic: false,
+              sourceMsgExpired: false,
+            },
+          })
+        }
+        elements.push({
+          elementType: 1,
+          elementId: '',
+          textElement: { content: patch.draft.text, atType: 0, atUid: '', atTinyId: '', atNtUid: '' },
+        })
+        const result = await msgService.setDraft(peer, elements)
+        if (result && typeof result.result === 'number' && result.result !== 0) {
+          throw new Error(`setDraft: ${result.errMsg} (${result.result})`)
+        }
+        updates.draft = {
+          text: patch.draft.text,
+          ...(patch.draft.replyToSeq ? { replyToSeq: patch.draft.replyToSeq } : {}),
+          date: Math.floor(Date.now() / 1000),
+        }
+      }
+    }
+
+    const latest = this.contacts.get(conversation.id) ?? conversation
+    if (!Object.keys(updates).length) return latest
+    if (conversation.chatType === CHAT_GROUP && !this.contacts.has(conversation.id)) {
+      return { ...latest, ...updates }
+    }
+    return this.mergeConversation({ ...latest, ...updates })
   }
 
   async setMemberRole(
@@ -1856,6 +2067,123 @@ export class QQKernelBridge {
     }
     if (!uin || !/^\d+$/.test(uin)) throw new Error(`QQ user ${userId} could not be resolved to a UIN`)
     await service.setBlock(Number(uin), blocked)
+    if (!/^\d+$/.test(userId)) this.updateBlockedUid(userId, blocked, false)
+  }
+
+  async getBlockedUsers(): Promise<string[]> {
+    await this.ensureBuddySnapshotLoaded()
+    const service = this.requireBuddyService()
+    if (!this.blockedUids.size && service.isBlocked) {
+      for (const uid of this.users.keys()) {
+        if (uid === this.config?.selfUid) continue
+        try {
+          if (service.isBlocked(uid)) this.blockedUids.add(uid)
+        } catch {}
+      }
+    }
+    return [...this.blockedUids]
+  }
+
+  async getFolders(): Promise<QQFolder[]> {
+    await this.ensureBuddySnapshotLoaded()
+    return this.friendFolders.map((folder) => ({ ...folder, memberIds: [...folder.memberIds] }))
+  }
+
+  async upsertFolder(input: { id?: string, title: string, memberIds: string[] }): Promise<QQFolder> {
+    const title = input.title.trim()
+    if (!title) throw new Error('folder title is required')
+    const service = this.requireBuddyService()
+    await this.ensureBuddySnapshotLoaded()
+    const desiredMembers = [...new Set(input.memberIds.filter((uid) => uid && uid !== this.config?.selfUid))]
+
+    let target: QQFolder | undefined
+    if (input.id !== undefined) {
+      const categoryId = Number(input.id)
+      if (!Number.isInteger(categoryId) || categoryId < 0) throw new Error(`invalid folder id: ${input.id}`)
+      target = this.friendFolders.find((folder) => folder.id === String(categoryId))
+      if (!target) throw new Error(`folder not found: ${input.id}`)
+      if (target.title !== title && service.renameCategory) {
+        const result = await service.renameCategory(categoryId, title)
+        if (result && typeof result.result === 'number' && result.result !== 0) {
+          throw new Error(`renameCategory: ${result.errMsg} (${result.result})`)
+        }
+      }
+    } else {
+      if (!service.addCategory) throw new Error('QQNT does not expose addCategory')
+      const beforeIds = new Set(this.friendFolders.map((folder) => folder.id))
+      const result = await service.addCategory(title)
+      if (result && typeof result.result === 'number' && result.result !== 0) {
+        throw new Error(`addCategory: ${result.errMsg} (${result.result})`)
+      }
+      await this.refreshBuddySnapshot()
+      target = this.friendFolders.find((folder) => !beforeIds.has(folder.id) && folder.title === title)
+        ?? this.friendFolders.find((folder) => !beforeIds.has(folder.id))
+        ?? this.friendFolders.find((folder) => folder.title === title)
+      if (!target) throw new Error(`created folder could not be resolved: ${title}`)
+    }
+
+    const categoryId = Number(target.id)
+    const currentSet = new Set(target.memberIds)
+    const desiredSet = new Set(desiredMembers)
+    const added = desiredMembers.filter((uid) => !currentSet.has(uid))
+    const removed = target.system ? [] : target.memberIds.filter((uid) => !desiredSet.has(uid))
+    if ((added.length || removed.length) && !service.setBatchBuddyCategory) {
+      throw new Error('QQNT does not expose setBatchBuddyCategory')
+    }
+    if (added.length) {
+      const result = await service.setBatchBuddyCategory!(added, categoryId)
+      if (result && typeof result.result === 'number' && result.result !== 0) {
+        throw new Error(`setBatchBuddyCategory: ${result.errMsg} (${result.result})`)
+      }
+    }
+    if (removed.length) {
+      const result = await service.setBatchBuddyCategory!(removed, 0)
+      if (result && typeof result.result === 'number' && result.result !== 0) {
+        throw new Error(`setBatchBuddyCategory: ${result.errMsg} (${result.result})`)
+      }
+    }
+    await this.refreshBuddySnapshot()
+    return this.friendFolders.find((folder) => folder.id === target!.id)
+      ?? { ...target, title, memberIds: desiredMembers }
+  }
+
+  async deleteFolder(id: string): Promise<void> {
+    const categoryId = Number(id)
+    if (!Number.isInteger(categoryId) || categoryId < 0) throw new Error(`invalid folder id: ${id}`)
+    if (categoryId === 0) throw new Error('default friend folder cannot be deleted')
+    const service = this.requireBuddyService()
+    if (!service.delCategory) throw new Error('QQNT does not expose delCategory')
+    const result = await service.delCategory(categoryId)
+    if (result && typeof result.result === 'number' && result.result !== 0) {
+      throw new Error(`delCategory: ${result.errMsg} (${result.result})`)
+    }
+    await this.refreshBuddySnapshot()
+  }
+
+  async reorderFolders(folderIds: string[]): Promise<void> {
+    const service = this.requireBuddyService()
+    if (!service.resortCategory) throw new Error('QQNT does not expose resortCategory')
+    await this.ensureBuddySnapshotLoaded()
+    const byId = new Map(this.friendFolders.map((folder) => [folder.id, folder]))
+    const ordered: Array<{ categoryId: number, categroyName: string }> = []
+    const seen = new Set<string>()
+    for (const id of folderIds) {
+      if (seen.has(id)) continue
+      const folder = byId.get(id)
+      if (!folder) continue
+      seen.add(id)
+      ordered.push({ categoryId: Number(folder.id), categroyName: folder.title })
+    }
+    for (const folder of this.friendFolders) {
+      if (seen.has(folder.id)) continue
+      ordered.push({ categoryId: Number(folder.id), categroyName: folder.title })
+    }
+    if (!ordered.length) return
+    const result = await service.resortCategory(ordered)
+    if (result && typeof result.result === 'number' && result.result !== 0) {
+      throw new Error(`resortCategory: ${result.errMsg} (${result.result})`)
+    }
+    await this.refreshBuddySnapshot()
   }
 
   private async hydrateRecentTopMessage(conversation: QQConversation): Promise<QQConversation> {
@@ -2212,6 +2540,7 @@ export class QQKernelBridge {
       packId: FAVORITE_STICKER_PACK_ID,
     }))
     for (const sticker of stickers) this.rememberSticker(sticker)
+    if (!cursor) this.lastFavoriteDigest = favoriteListDigest(result.emojiInfoList)
     return {
       stickers,
       nextCursor: stickers.length >= clamp(limit, 1, 200)
@@ -3369,13 +3698,18 @@ export class QQKernelBridge {
         const firstUnread = unreadCount > 0 && marker?.msgSeq && marker.msgSeq !== '0'
           ? marker
           : undefined
+        const boxMentions = unreadCount > 0 ? extractMsgBoxMentions(info.listOfSpecificEventTypeInfosInMsgBox) : { count: 0 }
+        const unreadMentions = boxMentions
+          ? (conversation.unreadMentions && boxMentions.count === 0 && unreadCount > 0 ? conversation.unreadMentions : boxMentions)
+          : (unreadCount === 0 ? { count: 0 } : conversation.unreadMentions)
         const merged = this.mergeConversation({
           ...conversation,
           unreadCount,
+          unreadMentions,
           firstUnread,
           readInboxMaxMessage: unreadCount > 0 ? conversation.readInboxMaxMessage : undefined,
         })
-        this.maybeEmitUpstreamRead(merged, previousUnread, unreadCount)
+        this.maybeEmitUpstreamRead(merged, previousUnread, unreadCount, undefined, undefined, conversation.unreadMentions, unreadMentions)
         if (firstUnread) found++
       }
       this.unreadBatchState = conversations.map((conversation) => {
@@ -4902,13 +5236,44 @@ export class QQKernelBridge {
         if (peerIds.size && !peerIds.has(pending.groupCode)) return
         pending.result.resolve(result)
       },
+      onContactUnreadCntUpdate: (
+        value: Map<number, Map<string, NativeUnreadCountEntry>> | {
+          newUnreadCntInfos?: Map<number, Map<string, NativeUnreadCountEntry>>
+        },
+      ) => {
+        const outer = value instanceof Map ? value : value?.newUnreadCntInfos
+        if (outer instanceof Map) this.handleContactUnreadCntUpdate(outer)
+      },
+      onMsgBoxChanged: (value: ContactMsgBoxInfo[] | { contactMsgBoxInfos?: ContactMsgBoxInfo[] }) => {
+        const items = Array.isArray(value) ? value : value?.contactMsgBoxInfos
+        if (Array.isArray(items)) this.handleMsgBoxChanged(items)
+      },
+      onDraftUpdate: (
+        peerOrPayload: { chatType: number, peerUid: string } | {
+          peer?: { chatType: number, peerUid: string }
+          msgElements?: MsgElement[]
+          draftTime?: string
+        },
+        msgElements?: MsgElement[],
+        draftTime?: string,
+      ) => {
+        if (!peerOrPayload || typeof peerOrPayload !== 'object') return
+        if ('peer' in peerOrPayload && peerOrPayload.peer) {
+          this.handleDraftUpdate(peerOrPayload.peer, peerOrPayload.msgElements ?? [], peerOrPayload.draftTime)
+        } else if ('chatType' in peerOrPayload && 'peerUid' in peerOrPayload) {
+          this.handleDraftUpdate(peerOrPayload, msgElements ?? [], draftTime)
+        }
+      },
+      onEmojiResourceUpdate: () => {
+        this.scheduleFavoriteStickerCheck()
+      },
       },
     ))
     this.listenerId = msgService.addKernelMsgListener(msgListener)
     log('info', `native listener registered service=message id=${this.listenerId || '<empty>'}`)
     const buddyListener = markBridgeListener(makeListener('NodeIKernelBuddyListener', kernel.NodeIKernelBuddyListener, {
-      onBuddyListChange: (value: Array<{ buddyList: ProfileSimpleInfo[] }> | {
-        data: Array<{ buddyList: ProfileSimpleInfo[] }>
+      onBuddyListChange: (value: NativeFriendGroup[] | {
+        data: NativeFriendGroup[]
       }) => {
         const categories = Array.isArray(value) ? value : value.data
         log('info', `buddy list update received: ${categories.reduce((sum, item) => sum + item.buddyList.length, 0)} users`)
@@ -4926,7 +5291,14 @@ export class QQKernelBridge {
             name: buddy.remark || buddy.nick || buddy.uin,
             avatarUrl: buddy.avatarUrl,
           })
-          if (this.users.has(buddy.uid)) this.upsertBuddy(buddy)
+          if (this.users.has(buddy.uid)) this.upsertBuddy(buddy, true)
+        }
+      },
+      onBlockChanged: (value: Map<string, boolean> | { blockInfos?: Map<string, boolean> }) => {
+        const infos = value instanceof Map ? value : value?.blockInfos
+        if (!(infos instanceof Map)) return
+        for (const [uid, blocked] of infos) {
+          if (uid && typeof blocked === 'boolean') this.updateBlockedUid(uid, blocked, true)
         }
       },
       onBuddyReqChange: (value: { unreadNums?: unknown, buddyReqs?: unknown } | unknown[]) => {
@@ -5761,8 +6133,15 @@ export class QQKernelBridge {
     sortedContactList: string[] | undefined,
     changedList: RecentContactInfo[],
     emitRead = false,
+    visited = new Set<object>(),
   ): void {
     for (const item of changedList) {
+      if (!item || typeof item !== 'object' || visited.has(item)) continue
+      visited.add(item)
+      // 群助手（chatType 7）等容器节点把实际会话变更挂在 `nestedChangedList` 中，跳过容器前先递归展开。
+      if (Array.isArray(item.nestedChangedList) && item.nestedChangedList.length) {
+        this.consumeRecentContactList(undefined, item.nestedChangedList, emitRead, visited)
+      }
       this.upsertRecent(item, emitRead)
       if (!isMessageChatType(item.chatType)) continue
       const id = conversationId(item.chatType, item.peerUid)
@@ -6071,10 +6450,15 @@ export class QQKernelBridge {
     }
     const candidate = object.data ?? object.categories
     if (Array.isArray(candidate)) {
-      const categories = candidate.flatMap((category) => {
+      const categories = candidate.flatMap((category): NativeFriendGroup[] => {
         if (!category || typeof category !== 'object') return []
-        const buddies = (category as { buddyList?: unknown }).buddyList
-        return Array.isArray(buddies) ? [{ buddyList: buddies as ProfileSimpleInfo[] }] : []
+        const record = category as Partial<NativeFriendGroup>
+        return Array.isArray(record.buddyList) ? [{
+          categoryId: record.categoryId,
+          categroyName: record.categroyName,
+          categoryName: record.categoryName,
+          buddyList: record.buddyList,
+        }] : []
       })
       this.replaceBuddySnapshot(categories)
     } else if (Array.isArray(object.buddyList)) {
@@ -6260,7 +6644,7 @@ export class QQKernelBridge {
         if (!message.outgoing) {
           this.unackedIncomingMessages.set(conversation.id, message.id)
         }
-        this.localMarkReadSuppressed.delete(conversation.id)
+        this.localLastReadSeq.delete(conversation.id)
         this.dispatch({ type: 'message', conversation, message })
         // 首次在进程内见到的 `onMsgInfoListUpdate` 可能针对重启前已落盘的消息，需同时补发 `message-reactions` 事件。
         if (source === 'onMsgInfoListUpdate' && record.emojiLikesList !== undefined) {
@@ -6635,6 +7019,42 @@ export class QQKernelBridge {
         this.recentTopMessages.set(id, candidate)
       }
     }
+    const muted = item.chatType === CHAT_C2C
+      ? (typeof item.isMsgDisturb === 'boolean' ? item.isMsgDisturb : (this.buddyMeta.get(item.peerUid)?.muted ?? current?.muted))
+      : undefined
+    const pinned = typeof item.topFlag === 'number'
+      ? item.topFlag !== 0
+      : (item.chatType === CHAT_C2C ? this.buddyMeta.get(item.peerUid)?.pinned : undefined) ?? current?.pinned
+    const pinnedAt = item.topFlagTime !== undefined
+      ? normalizeTimestampSec(item.topFlagTime)
+      : (item.chatType === CHAT_C2C ? this.buddyMeta.get(item.peerUid)?.pinnedAt : undefined) ?? current?.pinnedAt
+    const unreadMark = item.unreadFlag !== undefined
+      ? parseUnreadFlag(item.unreadFlag)
+      : current?.unreadMark
+    const boxMentions = extractMsgBoxMentions(item.listOfSpecificEventTypeInfosInMsgBox)
+    let unreadMentions: QQUnreadMentions | undefined = current?.unreadMentions
+    if (nextUnread === 0) {
+      unreadMentions = current?.unreadMentions !== undefined || item.atType !== undefined || boxMentions !== undefined
+        ? { count: 0 }
+        : undefined
+    } else if (boxMentions) {
+      const count = item.atType && item.atType > 0 ? Math.max(1, boxMentions.count) : boxMentions.count
+      unreadMentions = { count, ...(boxMentions.messageSequences?.length ? { messageSequences: boxMentions.messageSequences } : {}) }
+    } else if (item.atType !== undefined) {
+      unreadMentions = item.atType > 0 ? { count: Math.max(1, current?.unreadMentions?.count ?? 0) } : { count: 0 }
+    }
+    let draft: QQDraft | null | undefined = current?.draft
+    if (typeof item.draftFlag === 'number') {
+      if (item.draftFlag > 0 && Array.isArray(item.draft) && item.draft.length) {
+        const text = item.draft.map((elem) => elem.content ?? elem.custom_content ?? '').join('')
+        draft = text ? { text, date: normalizeTimestampSec(item.draftTime) ?? Math.floor(Date.now() / 1000) } : null
+      } else {
+        draft = null
+      }
+    }
+    if (item.chatType === CHAT_C2C && typeof item.isBlock === 'boolean') {
+      this.updateBlockedUid(item.peerUid, item.isBlock, emitRead)
+    }
     const conversation: QQConversation = {
       id,
       kind: item.chatType === CHAT_GROUP ? 'group' : 'direct',
@@ -6645,7 +7065,13 @@ export class QQKernelBridge {
       chatType: item.chatType,
       avatarUrl: user?.avatarUrl || group?.avatarUrl || item.avatarUrl,
       groupMsgMask: item.chatType === CHAT_GROUP ? this.groupMsgMasks.get(item.peerUin || item.peerUid) : undefined,
+      muted,
+      pinned,
+      pinnedAt,
+      unreadMark,
       unreadCount: nextUnread,
+      unreadMentions,
+      draft,
       // `abstractContent` 仅为有损文本摘要，lastMessage 统一通过 msgId 从消息服务拉取真实记录。
       lastMessage: current?.lastMessage,
       firstUnread: nextUnread > 0 ? current?.firstUnread : undefined,
@@ -6653,44 +7079,73 @@ export class QQKernelBridge {
     }
     const merged = this.mergeConversation(conversation)
     if (emitRead) {
-      this.maybeEmitUpstreamRead(merged, previousUnread, nextUnread, item.msgId || undefined)
+      const statePatch = diffConversationState(current, merged)
+      if (statePatch) {
+        this.dispatch({
+          type: 'conversation-state',
+          conversation: merged,
+          patch: statePatch,
+          timestamp: Math.floor(Date.now() / 1000),
+        })
+      }
+      this.maybeEmitUpstreamRead(
+        merged,
+        previousUnread,
+        nextUnread,
+        item.msgId || undefined,
+        item.msgSeq || undefined,
+        current?.unreadMentions,
+        merged.unreadMentions,
+      )
     }
   }
 
   /**
-   * QQ 侧（手机 QQ / 桌面 QQ 等）将未读数归零时推送 `read` 事件。
-   * 由本进程 `markRead()` 主动触发的回显会在短期内抑制，避免把客户端普通 `readHistory` 误判成外部已读。
+   * QQ 侧（手机 QQ / 桌面 QQ 等）未读数下降（含部分已读）或归零时推送 `read` 事件。
+   * 由本进程 `markRead()` 主动触发的回显按 `localLastReadSeq` 精确抑制。
    */
   private maybeEmitUpstreamRead(
     conversation: QQConversation,
     previousUnread: number,
     nextUnread: number,
     hintedMessageId?: string,
+    hintedSeq?: string,
+    prevMentions?: QQUnreadMentions,
+    nextMentions?: QQUnreadMentions,
   ): void {
-    if (nextUnread > 0) return
-    const unackedId = this.unackedIncomingMessages.get(conversation.id)
-    this.unackedIncomingMessages.delete(conversation.id)
-    const suppressed = this.localMarkReadSuppressed.get(conversation.id)
-    if (suppressed && suppressed.expiresAt <= Date.now()) {
-      this.localMarkReadSuppressed.delete(conversation.id)
+    const unackedId = nextUnread === 0 ? this.unackedIncomingMessages.get(conversation.id) : undefined
+    if (nextUnread === 0) this.unackedIncomingMessages.delete(conversation.id)
+    const suppressed = this.localLastReadSeq.get(conversation.id)
+    if (suppressed) {
+      const isEcho = (nextUnread === 0 && suppressed.messageId === '__ALL__' && Date.now() - suppressed.at < LOCAL_READ_ECHO_FALLBACK_MS)
+        || (hintedMessageId !== undefined && suppressed.messageId === hintedMessageId && nextUnread === 0)
+        || (hintedSeq !== undefined && suppressed.seq !== undefined && compareDecimalSeq(hintedSeq, suppressed.seq) <= 0)
+        || (!hintedSeq && Date.now() - suppressed.at < LOCAL_READ_ECHO_FALLBACK_MS)
+      if (isEcho) return
+      if (Date.now() - suppressed.at >= LOCAL_READ_ECHO_FALLBACK_MS) {
+        this.localLastReadSeq.delete(conversation.id)
+      }
     }
-    if (this.localMarkReadSuppressed.has(conversation.id)) return
-    if (previousUnread <= 0 && !unackedId) return
-    const upToMessageId = hintedMessageId
-      || conversation.lastMessage?.id
-      || this.recentTopMessages.get(conversation.id)?.id
-      || unackedId
-    if (!upToMessageId) return
+    const decreased = nextUnread < previousUnread
+    if (!decreased && !(nextUnread === 0 && unackedId)) return
+    const upToMessageId = nextUnread === 0
+      ? (hintedMessageId || conversation.lastMessage?.id || this.recentTopMessages.get(conversation.id)?.id || unackedId)
+      : hintedMessageId
+    if (!upToMessageId && !hintedSeq && nextUnread > 0 && !decreased) return
     this.dispatch({
       type: 'read',
       conversation,
-      upToMessageId,
-      unreadCount: 0,
+      ...(upToMessageId ? { upToMessageId } : {}),
+      ...(hintedSeq ? { nativeSequence: hintedSeq } : {}),
+      unreadCount: nextUnread,
+      ...(nextMentions !== undefined ? { unreadMentions: nextMentions } : {}),
+      clearMentions: nextUnread === 0 || (nextMentions?.count === 0 && (prevMentions?.count ?? 0) > 0),
+      clearUnreadMark: nextUnread === 0,
       timestamp: Math.floor(Date.now() / 1000),
     })
   }
 
-  private upsertBuddy(buddy: ProfileSimpleInfo): void {
+  private upsertBuddy(buddy: ProfileSimpleInfo, emitEvents = false): void {
     const previous = this.users.get(buddy.uid) ?? this.seenUsers.get(buddy.uid)
     const signature = buddy.baseInfo?.longNick ?? buddy.coreInfo?.longNick ?? buddy.longNick
     const user = {
@@ -6702,14 +7157,40 @@ export class QQKernelBridge {
       ...user,
       name: buddy.nick || buddy.remark || buddy.uin,
     })
+    const prevMeta = this.buddyMeta.get(buddy.uid)
+    const nextMuted = typeof buddy.isMsgDisturb === 'boolean' ? buddy.isMsgDisturb : prevMeta?.muted
+    const parsedTopTime = buddy.topTime !== undefined ? normalizeTimestampSec(buddy.topTime) : undefined
+    const nextPinned = parsedTopTime !== undefined ? parsedTopTime > 0 : prevMeta?.pinned
+    const nextPinnedAt = parsedTopTime !== undefined ? parsedTopTime : prevMeta?.pinnedAt
+    const nextBlocked = typeof buddy.isBlock === 'boolean' ? buddy.isBlock : prevMeta?.blocked
+    if (nextMuted !== undefined || nextPinned !== undefined || nextPinnedAt !== undefined || nextBlocked !== undefined) {
+      this.buddyMeta.set(buddy.uid, { muted: nextMuted, pinned: nextPinned, pinnedAt: nextPinnedAt, blocked: nextBlocked })
+    }
+    if (typeof buddy.isBlock === 'boolean') {
+      this.updateBlockedUid(buddy.uid, buddy.isBlock, emitEvents && this.buddySnapshotLoaded)
+    }
     const id = conversationId(CHAT_C2C, buddy.uid)
     const current = this.contacts.get(id)
     if (!current) return
-    this.mergeConversation({
+    const merged = this.mergeConversation({
       id, kind: 'direct', title: user.name, peerUid: buddy.uid, peerUin: buddy.uin,
       chatType: CHAT_C2C, avatarUrl: buddy.avatarUrl, unreadCount: current?.unreadCount,
       lastMessage: current?.lastMessage,
+      muted: nextMuted,
+      pinned: nextPinned,
+      pinnedAt: nextPinnedAt,
     })
+    if (emitEvents && this.buddySnapshotLoaded) {
+      const patch = diffConversationState(current, merged)
+      if (patch) {
+        this.dispatch({
+          type: 'conversation-state',
+          conversation: merged,
+          patch,
+          timestamp: Math.floor(Date.now() / 1000),
+        })
+      }
+    }
   }
 
   private upsertProfile(profile: ProfileSimpleInfo): void {
@@ -6754,8 +7235,11 @@ export class QQKernelBridge {
     })
     this.materializeGroupAssistant(group.groupCode)
     const id = conversationId(CHAT_GROUP, group.groupCode)
-    if (!this.contacts.has(id)) return
-    this.mergeConversation({
+    const current = this.contacts.get(id)
+    if (!current) return
+    const pinned = typeof group.isTop === 'boolean' ? group.isTop : undefined
+    const pinnedAt = group.toppedTimestamp !== undefined ? normalizeTimestampSec(group.toppedTimestamp) : undefined
+    const merged = this.mergeConversation({
       id,
       kind: 'group',
       title: name,
@@ -6766,21 +7250,66 @@ export class QQKernelBridge {
       participantCount: group.memberCount ?? group.memberNum,
       selfRole: mapMemberRole(group.memberRole ?? group.cmdUinPrivilege),
       groupMsgMask,
+      ...(pinned !== undefined ? { pinned } : {}),
+      ...(pinnedAt !== undefined ? { pinnedAt } : {}),
     })
+    if (previous) {
+      const patch = diffConversationState(current, merged)
+      if (patch) {
+        this.dispatch({
+          type: 'conversation-state',
+          conversation: merged,
+          patch,
+          timestamp: Math.floor(Date.now() / 1000),
+        })
+      }
+    }
   }
 
-  private updateGroupMsgMask(groupCode: string, groupMsgMask: number): void {
+  private updateGroupMsgMask(groupCode: string, groupMsgMask: number, emit = true): void {
+    const previousMask = this.groupMsgMasks.get(groupCode)
     this.groupMsgMasks.set(groupCode, groupMsgMask)
     const id = conversationId(CHAT_GROUP, groupCode)
+    const shouldEmit = emit && this.groupMsgMasksLoaded && previousMask !== groupMsgMask
     if (groupMsgMask !== GroupMsgMask.ASSISTANT && this.assistantMaterializedGroups.delete(groupCode)) {
+      const previous = this.contacts.get(id)
       this.contacts.delete(id)
+      if (shouldEmit) {
+        const group = this.groups.get(groupCode)
+        const conversation: QQConversation = previous
+          ? { ...previous, groupMsgMask }
+          : {
+              id, kind: 'group', title: group?.name || groupCode,
+              peerUid: groupCode, peerUin: groupCode, chatType: CHAT_GROUP, groupMsgMask,
+            }
+        this.dispatch({
+          type: 'conversation-state',
+          conversation,
+          patch: { groupMsgMask },
+          timestamp: Math.floor(Date.now() / 1000),
+        })
+      }
       return
     }
     const current = this.contacts.get(id)
+    let updated: QQConversation | undefined
     if (current?.chatType === CHAT_GROUP) {
-      this.mergeConversation({ ...current, groupMsgMask })
+      updated = this.mergeConversation({ ...current, groupMsgMask })
     }
     this.materializeGroupAssistant(groupCode)
+    if (shouldEmit) {
+      const group = this.groups.get(groupCode)
+      const conversation = updated ?? this.contacts.get(id) ?? {
+        id, kind: 'group', title: group?.name || groupCode,
+        peerUid: groupCode, peerUin: groupCode, chatType: CHAT_GROUP, groupMsgMask,
+      }
+      this.dispatch({
+        type: 'conversation-state',
+        conversation,
+        patch: { groupMsgMask },
+        timestamp: Math.floor(Date.now() / 1000),
+      })
+    }
   }
 
   private materializeGroupAssistant(groupCode: string): void {
@@ -6838,7 +7367,13 @@ export class QQKernelBridge {
       groupMsgMask: next.groupMsgMask
         ?? current?.groupMsgMask
         ?? (next.chatType === CHAT_GROUP ? this.groupMsgMasks.get(peerKey) : undefined),
+      muted: next.muted !== undefined ? next.muted : current?.muted,
+      pinned: next.pinned !== undefined ? next.pinned : current?.pinned,
+      pinnedAt: next.pinnedAt !== undefined ? next.pinnedAt : current?.pinnedAt,
+      unreadMark: next.unreadMark !== undefined ? next.unreadMark : current?.unreadMark,
       unreadCount: next.unreadCount ?? current?.unreadCount,
+      unreadMentions: next.unreadMentions !== undefined ? next.unreadMentions : current?.unreadMentions,
+      draft: next.draft !== undefined ? next.draft : current?.draft,
       lastMessage: next.lastMessage ?? current?.lastMessage,
     }
     this.contacts.set(merged.id, merged)
@@ -6846,16 +7381,46 @@ export class QQKernelBridge {
   }
 
   private replaceBuddySnapshot(
-    categories: Array<{ buddyList: ProfileSimpleInfo[] }>,
+    categories: NativeFriendGroup[],
   ): void {
+    const wasLoaded = this.buddySnapshotLoaded
     const buddies = categories
       .flatMap((category) => category.buddyList)
       .filter((buddy) => buddy.uid.trim())
     const keep = new Set(buddies.map((buddy) => buddy.uid))
     if (this.config?.selfUid) keep.add(this.config.selfUid)
     for (const uid of this.users.keys()) if (!keep.has(uid)) this.users.delete(uid)
-    for (const buddy of buddies) this.upsertBuddy(buddy)
+
+    const nextFolders: QQFolder[] = []
+    const hasCategoryMeta = categories.some((category) => typeof category.categoryId === 'number')
+    if (hasCategoryMeta) {
+      for (const [index, category] of categories.entries()) {
+        if (typeof category.categoryId !== 'number') continue
+        const title = (category.categroyName ?? category.categoryName ?? '').trim() || `分组 ${category.categoryId}`
+        const memberIds = [...new Set(category.buddyList.map((buddy) => buddy.uid).filter((uid) => uid && uid !== this.config?.selfUid))]
+        nextFolders.push({
+          id: String(category.categoryId),
+          title,
+          memberIds,
+          order: index,
+          ...(category.categoryId === 0 ? { system: true } : {}),
+        })
+      }
+      const prevDigest = JSON.stringify(this.friendFolders)
+      const nextDigest = JSON.stringify(nextFolders)
+      this.friendFolders = nextFolders
+      if (wasLoaded && prevDigest !== nextDigest) {
+        this.dispatch({
+          type: 'folders-snapshot',
+          folders: nextFolders.map((folder) => ({ ...folder, memberIds: [...folder.memberIds] })),
+          timestamp: Math.floor(Date.now() / 1000),
+        })
+      }
+    }
+
+    for (const buddy of buddies) this.upsertBuddy(buddy, wasLoaded)
     this.buddySnapshotLoaded = true
+    this.resolveBuddyListUpdates()
   }
 
   private enrichBuddyNames(): void {
@@ -8096,6 +8661,210 @@ export class QQKernelBridge {
   private invalidateFavoriteStickerPack(): void {
     this.stickerPacks.delete(FAVORITE_STICKER_PACK_ID)
     this.favoriteStickerPackPromise = undefined
+    this.lastFavoriteDigest = undefined
+  }
+
+  private handleContactUnreadCntUpdate(outer: Map<number, Map<string, NativeUnreadCountEntry>>): void {
+    for (const [chatType, inner] of outer) {
+      if (!isMessageChatType(chatType) || !(inner instanceof Map)) continue
+      for (const [peerUid, entry] of inner) {
+        if (!peerUid || !entry) continue
+        const id = conversationId(chatType, peerUid)
+        const current = this.contacts.get(id)
+        const previousUnread = current?.unreadCount ?? 0
+        const nextUnread = typeof entry.show_unread_cnt?.cnt === 'number'
+          ? Math.max(0, entry.show_unread_cnt.cnt)
+          : previousUnread
+        const atMe = entry.atme_unread_cnt?.cnt ?? 0
+        const atAll = entry.atall_unread_cnt?.cnt ?? 0
+        const relatedIsAt = entry.last_related_to_me_type === 2 || entry.last_related_to_me_type === 4
+        const relatedCount = relatedIsAt && typeof entry.related_to_me_cnt === 'number' ? Math.max(0, entry.related_to_me_cnt) : 0
+        const mentionCount = nextUnread === 0 ? 0 : Math.max(atMe + atAll, relatedCount)
+        const hasMentionField = entry.atme_unread_cnt !== undefined
+          || entry.atall_unread_cnt !== undefined
+          || entry.related_to_me_cnt !== undefined
+          || nextUnread === 0
+        const nextMentions: QQUnreadMentions | undefined = hasMentionField
+          ? {
+              count: mentionCount,
+              ...(mentionCount > 0 && current?.unreadMentions?.messageSequences?.length
+                ? { messageSequences: current.unreadMentions.messageSequences }
+                : {}),
+            }
+          : current?.unreadMentions
+        const merged = this.mergeConversation({
+          ...(current ?? {
+            id, kind: chatType === CHAT_GROUP ? 'group' : 'direct', title: peerUid,
+            peerUid, peerUin: chatType === CHAT_GROUP ? peerUid : '', chatType,
+          }),
+          unreadCount: nextUnread,
+          unreadMentions: nextMentions,
+          ...(nextUnread === 0 ? { firstUnread: undefined, readInboxMaxMessage: undefined } : {}),
+        })
+        const patch = diffConversationState(current, merged)
+        if (patch) {
+          this.dispatch({
+            type: 'conversation-state',
+            conversation: merged,
+            patch,
+            timestamp: Math.floor(Date.now() / 1000),
+          })
+        }
+        this.maybeEmitUpstreamRead(merged, previousUnread, nextUnread, undefined, undefined, current?.unreadMentions, nextMentions)
+      }
+    }
+  }
+
+  private handleMsgBoxChanged(items: ContactMsgBoxInfo[]): void {
+    for (const info of items) {
+      if (!info?.contact || !isMessageChatType(info.contact.chatType)) continue
+      const id = conversationId(info.contact.chatType, info.contact.peerUid)
+      const current = this.contacts.get(id)
+      const mentions = extractMsgBoxMentions(info.listOfSpecificEventTypeInfosInMsgBox)
+      if (!mentions) continue
+      const merged = this.mergeConversation({
+        ...(current ?? {
+          id, kind: info.contact.chatType === CHAT_GROUP ? 'group' : 'direct', title: info.contact.peerUid,
+          peerUid: info.contact.peerUid, peerUin: info.contact.chatType === CHAT_GROUP ? info.contact.peerUid : '',
+          chatType: info.contact.chatType,
+        }),
+        unreadMentions: mentions,
+      })
+      const patch = diffConversationState(current, merged)
+      if (patch) {
+        this.dispatch({
+          type: 'conversation-state',
+          conversation: merged,
+          patch,
+          timestamp: Math.floor(Date.now() / 1000),
+        })
+      }
+    }
+  }
+
+  private handleDraftUpdate(peer: { chatType: number, peerUid: string }, msgElements: MsgElement[], draftTime?: string): void {
+    if (!isMessageChatType(peer.chatType)) return
+    const id = conversationId(peer.chatType, peer.peerUid)
+    const current = this.contacts.get(id)
+    let text = ''
+    let replyToSeq: string | undefined
+    for (const elem of msgElements) {
+      if (elem.elementType === 1 && elem.textElement?.content) {
+        text += elem.textElement.content
+      } else if (elem.elementType === 7 && elem.replyElement?.replayMsgSeq) {
+        replyToSeq = elem.replyElement.replayMsgSeq
+      }
+    }
+    const draft: QQDraft | null = text
+      ? { text, ...(replyToSeq ? { replyToSeq } : {}), date: normalizeTimestampSec(draftTime) ?? Math.floor(Date.now() / 1000) }
+      : null
+    const merged = this.mergeConversation({
+      ...(current ?? {
+        id, kind: peer.chatType === CHAT_GROUP ? 'group' : 'direct', title: peer.peerUid,
+        peerUid: peer.peerUid, peerUin: peer.chatType === CHAT_GROUP ? peer.peerUid : '',
+        chatType: peer.chatType,
+      }),
+      draft,
+    })
+    const patch = diffConversationState(current, merged)
+    if (patch) {
+      this.dispatch({
+        type: 'conversation-state',
+        conversation: merged,
+        patch,
+        timestamp: Math.floor(Date.now() / 1000),
+      })
+    }
+  }
+
+  private updateBlockedUid(uid: string, blocked: boolean, emit: boolean): void {
+    const had = this.blockedUids.has(uid)
+    if (blocked) this.blockedUids.add(uid)
+    else this.blockedUids.delete(uid)
+    const prevMeta = this.buddyMeta.get(uid)
+    if (prevMeta || blocked) this.buddyMeta.set(uid, { ...prevMeta, blocked })
+    if (emit && had !== blocked) {
+      this.dispatch({
+        type: 'block',
+        userId: uid,
+        blocked,
+        timestamp: Math.floor(Date.now() / 1000),
+      })
+    }
+  }
+
+  private startFavoriteStickerPoll(): void {
+    if (this.favoritePollTimer) clearInterval(this.favoritePollTimer)
+    if (!this.msgService?.fetchFavEmojiList) return
+    this.favoritePollTimer = setInterval(() => {
+      void this.checkFavoriteStickersChanged(false)
+    }, FAVORITE_STICKER_POLL_INTERVAL_MS)
+    this.favoritePollTimer.unref?.()
+  }
+
+  private scheduleFavoriteStickerCheck(): void {
+    if (!this.msgService?.fetchFavEmojiList) return
+    if (this.favoriteCheckTimer) clearTimeout(this.favoriteCheckTimer)
+    this.favoriteCheckTimer = setTimeout(() => {
+      this.favoriteCheckTimer = undefined
+      void this.checkFavoriteStickersChanged(true)
+    }, FAVORITE_STICKER_EVENT_DEBOUNCE_MS)
+    this.favoriteCheckTimer.unref?.()
+  }
+
+  private async checkFavoriteStickersChanged(fromEvent: boolean): Promise<void> {
+    const service = this.msgService
+    if (!service?.fetchFavEmojiList) return
+    try {
+      const result = await service.fetchFavEmojiList('', 200, true, true)
+      if (result.result !== 0) return
+      const digest = favoriteListDigest(result.emojiInfoList)
+      const previous = this.lastFavoriteDigest
+      if ((previous !== undefined && digest !== previous) || (fromEvent && previous === undefined)) {
+        this.invalidateFavoriteStickerPack()
+        this.lastFavoriteDigest = digest
+        this.dispatch({
+          type: 'favorite-stickers-changed',
+          packId: FAVORITE_STICKER_PACK_ID,
+          timestamp: Math.floor(Date.now() / 1000),
+        })
+      } else {
+        this.lastFavoriteDigest = digest
+      }
+    } catch (error) {
+      log('warn', 'favorite sticker digest check failed', error)
+    }
+  }
+
+  private findCachedMessageSeq(conversationIdValue: string, messageId: string): string | undefined {
+    const conv = this.contacts.get(conversationIdValue)
+    if (conv?.lastMessage?.id === messageId && conv.lastMessage.msgSeq) return conv.lastMessage.msgSeq
+    const top = this.recentTopMessages.get(conversationIdValue)
+    if (top?.id === messageId && top.msgSeq) return top.msgSeq
+    const list = this.messages.get(conversationIdValue)
+    return list?.find((item) => item.id === messageId)?.msgSeq
+  }
+
+  private resolveBuddyListUpdates(): void {
+    for (const resolve of this.pendingBuddyListUpdates) resolve()
+    this.pendingBuddyListUpdates.clear()
+  }
+
+  private async ensureBuddySnapshotLoaded(): Promise<void> {
+    if (this.buddySnapshotLoaded) return
+    await this.refreshBuddySnapshot()
+  }
+
+  private async refreshBuddySnapshot(): Promise<void> {
+    let resolveWait!: () => void
+    const waited = new Promise<void>((resolve) => { resolveWait = resolve })
+    this.pendingBuddyListUpdates.add(resolveWait)
+    try {
+      await withTimeout(this.requestBuddyList(), 2_000, 'QQ buddy refresh timed out')
+      await withTimeout(waited, 1_500, 'QQ buddy list callback timed out').catch(() => {})
+    } finally {
+      this.pendingBuddyListUpdates.delete(resolveWait)
+    }
   }
 
   private async mapFavoriteSticker(
@@ -11966,7 +12735,19 @@ function eventSummary(event: QQEvent): string {
     return `type=voice-transcript conversation=${event.conversation.id} message=${event.messageId} text=${JSON.stringify(truncateLogText(event.transcript))}`
   }
   if (event.type === 'read') {
-    return `type=read conversation=${event.conversation.id} upTo=${event.upToMessageId} unread=${event.unreadCount}`
+    return `type=read conversation=${event.conversation.id} upTo=${event.upToMessageId ?? ''} seq=${event.nativeSequence ?? ''} unread=${event.unreadCount}`
+  }
+  if (event.type === 'conversation-state') {
+    return `type=conversation-state conversation=${event.conversation.id} keys=${Object.keys(event.patch).join(',')}`
+  }
+  if (event.type === 'folders-snapshot') {
+    return `type=folders-snapshot count=${event.folders.length}`
+  }
+  if (event.type === 'block') {
+    return `type=block user=${event.userId} blocked=${event.blocked}`
+  }
+  if (event.type === 'favorite-stickers-changed') {
+    return `type=favorite-stickers-changed pack=${event.packId ?? ''}`
   }
   return `type=message-reactions conversation=${event.conversation.id} title=${JSON.stringify(event.conversation.title)} avatar=${event.conversation.avatar?.id ?? '<none>'} message=${event.target.messageId} reactions=${event.context.reactions.length}`
 }
@@ -12427,4 +13208,96 @@ function readU24LE(bytes: Uint8Array, offset: number): number {
 function readU32BE(bytes: Uint8Array, offset: number): number {
   return bytes[offset]! * 0x1000000 + bytes[offset + 1]! * 0x10000
     + bytes[offset + 2]! * 0x100 + bytes[offset + 3]!
+}
+
+function normalizeTimestampSec(raw: string | number | undefined): number | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined
+  const num = Number(raw)
+  if (!Number.isFinite(num) || num <= 0) return num === 0 ? 0 : undefined
+  return num > 1_000_000_000_000 ? Math.floor(num / 1_000) : Math.floor(num)
+}
+
+function parseUnreadFlag(raw: string | number): boolean {
+  if (typeof raw === 'number') return raw !== 0
+  const trimmed = raw.trim().toLowerCase()
+  return trimmed === '1' || trimmed === 'true'
+}
+
+function compareDecimalSeq(left: string, right: string): number {
+  if (/^\d+$/.test(left) && /^\d+$/.test(right)) {
+    const a = BigInt(left)
+    const b = BigInt(right)
+    return a < b ? -1 : a > b ? 1 : 0
+  }
+  return left < right ? -1 : left > right ? 1 : 0
+}
+
+function extractMsgBoxMentions(
+  entries: ContactMsgBoxInfo['listOfSpecificEventTypeInfosInMsgBox'],
+): QQUnreadMentions | undefined {
+  if (!Array.isArray(entries)) return undefined
+  const seqs: string[] = []
+  const seen = new Set<string>()
+  for (const entry of entries) {
+    // 1: @me, 2: @all
+    if (entry.eventTypeInMsgBox !== 1 && entry.eventTypeInMsgBox !== 2) continue
+    for (const info of entry.msgInfos ?? []) {
+      if (info?.msgSeq && !seen.has(info.msgSeq)) {
+        seen.add(info.msgSeq)
+        seqs.push(info.msgSeq)
+      }
+    }
+  }
+  return { count: seqs.length, ...(seqs.length ? { messageSequences: seqs } : {}) }
+}
+
+function diffConversationState(
+  previous: QQConversation | undefined,
+  next: QQConversation,
+): QQConversationStatePatch | undefined {
+  if (!previous) return undefined
+  const patch: QQConversationStatePatch = {}
+  let changed = false
+  if (previous.groupMsgMask !== next.groupMsgMask && next.groupMsgMask !== undefined) {
+    patch.groupMsgMask = next.groupMsgMask
+    changed = true
+  }
+  if (previous.muted !== next.muted && next.muted !== undefined) {
+    patch.muted = next.muted
+    changed = true
+  }
+  if (previous.pinned !== next.pinned && next.pinned !== undefined) {
+    patch.pinned = next.pinned
+    patch.pinnedAt = next.pinnedAt
+    changed = true
+  } else if (next.pinned && previous.pinnedAt !== next.pinnedAt && next.pinnedAt !== undefined) {
+    patch.pinned = true
+    patch.pinnedAt = next.pinnedAt
+    changed = true
+  }
+  if (previous.unreadMark !== next.unreadMark && next.unreadMark !== undefined) {
+    patch.unreadMark = next.unreadMark
+    changed = true
+  }
+  if (next.unreadMentions !== undefined
+    && JSON.stringify(previous.unreadMentions ?? null) !== JSON.stringify(next.unreadMentions)) {
+    patch.unreadMentions = next.unreadMentions
+    changed = true
+  }
+  if (next.draft !== undefined && JSON.stringify(previous.draft ?? null) !== JSON.stringify(next.draft)) {
+    patch.draft = next.draft
+    changed = true
+  }
+  return changed ? patch : undefined
+}
+
+function favoriteListDigest(items: readonly CustomEmotionData[]): string {
+  const hash = createHash('sha1')
+  for (const item of items) {
+    hash.update(item.resId ?? '')
+    hash.update('\0')
+    hash.update(item.md5 ?? '')
+    hash.update('\n')
+  }
+  return hash.digest('hex')
 }

@@ -2044,7 +2044,7 @@ describe('QQKernelBridge', () => {
 
     await expect(bridge.markRead(
       bridge.getConversation('uid-1715311957'), 'already-gone',
-    )).resolves.toBeUndefined()
+    )).resolves.toMatchObject({ ok: true, unreadCount: 0, readMessageId: 'already-gone' })
   })
 
   it('keeps the newest real message when an older info update arrives later', async () => {
@@ -10073,7 +10073,7 @@ describe('QQBridgeServer', () => {
     const base = `http://127.0.0.1:${server.address().port}/v1`
 
     await expect(fetch(`${base}/status`).then((response) => response.json())).resolves.toMatchObject({
-      protocolVersion: 36, ready: true, flashTransferSupported: true,
+      protocolVersion: 37, ready: true, flashTransferSupported: true,
     })
     const manifest = {
       name: 'remote reuse', framing: 'length-prefixed-v1',
@@ -10642,7 +10642,7 @@ describe('QQBridgeServer', () => {
     const { port } = server.address()
     const base = `http://127.0.0.1:${port}/v1`
     await expect(fetch(`${base}/status`).then((response) => response.json())).resolves.toMatchObject({
-      protocolVersion: 36, ready: true, selfUin: '10000',
+      protocolVersion: 37, ready: true, selfUin: '10000',
     })
     const dialogs = await fetch(`${base}/dialogs`)
     expect(dialogs.status).toBe(200)
@@ -10729,7 +10729,7 @@ describe('QQBridgeServer', () => {
       body: JSON.stringify({ conversationId: 'uid-1715311957', messageId: 'm1' }),
     })
     expect(read.status).toBe(200)
-    await expect(read.json()).resolves.toEqual({ ok: true })
+    await expect(read.json()).resolves.toMatchObject({ ok: true, unreadCount: 0, readMessageId: 'm1' })
     expect(f.msg.setSpecificMsgReadAndReport).toHaveBeenCalledWith(
       expect.objectContaining({ chatType: 1, peerUid: 'uid-1715311957' }), 'm1',
     )
@@ -10741,7 +10741,7 @@ describe('QQBridgeServer', () => {
       body: JSON.stringify({ conversationId: 'uid-1715311957', messageId: 'already-gone' }),
     })
     expect(repeatedRead.status).toBe(200)
-    await expect(repeatedRead.json()).resolves.toEqual({ ok: true })
+    await expect(repeatedRead.json()).resolves.toMatchObject({ ok: true, unreadCount: 0, readMessageId: 'already-gone' })
   })
 
   it('E2E: sends an ordered HTTP body as interleaved text and image elements', async () => {
@@ -12497,6 +12497,248 @@ describe('QQBridgeServer', () => {
       socket.close()
       await once(socket, 'close')
       bridge.detach()
+    }
+  })
+})
+
+describe('protocol v37 sync APIs', () => {
+  function attachWithListeners() {
+    const f = fixture()
+    let recentHandlers: Record<string, (...args: any[]) => void> = {}
+    let msgHandlers: Record<string, (...args: any[]) => void> = {}
+    let buddyHandlers: Record<string, (...args: any[]) => void> = {}
+    const origAddMsg = f.msg.addKernelMsgListener
+    f.msg.addKernelMsgListener = vi.fn((listener: any) => {
+      msgHandlers = listener.handlers ?? listener
+      return origAddMsg(listener)
+    })
+    const origAddBuddy = f.buddy.addKernelBuddyListener
+    f.buddy.addKernelBuddyListener = vi.fn((listener: any) => {
+      buddyHandlers = listener.handlers ?? listener
+      return origAddBuddy(listener)
+    })
+    ;(f.recent as Record<string, unknown>).addKernelRecentContactListener = vi.fn((listener: any) => {
+      recentHandlers = listener.handlers ?? listener
+      return 'recent-listener'
+    })
+    const bridge = new QQKernelBridge()
+    const events: QQEvent[] = []
+    const queue = bridge.subscribe()
+    const draining = (async () => {
+      for await (const event of queue) events.push(event)
+    })()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+    return {
+      f, bridge, events,
+      get recentHandlers() { return recentHandlers },
+      get msgHandlers() { return msgHandlers },
+      get buddyHandlers() { return buddyHandlers },
+      async cleanup() {
+        bridge.detach()
+        bridge.unsubscribe(queue)
+        await draining.catch(() => {})
+      },
+    }
+  }
+
+  it('expands nestedChangedList, emits partial reads, mentions, drafts, masks, and block events', async () => {
+    const ctx = attachWithListeners()
+    try {
+      ctx.f.emitGroupList([{ groupCode: '2001', groupName: 'Nested Group' }])
+      ctx.f.emitGroupMsgMasks([{ groupCode: '2001', msgMask: GroupMsgMask.ASSISTANT }])
+
+      // Group assistant container (chatType 7) wraps nestedChangedList
+      ctx.recentHandlers.onRecentContactListChanged?.({
+        changedList: [{
+          chatType: 7, peerUid: 'group-helper', peerUin: '', peerName: '群助手', remark: '', avatarUrl: '',
+          unreadCnt: '1', msgId: '',
+          nestedChangedList: [{
+            chatType: 2, peerUid: '2001', peerUin: '2001', peerName: 'Nested Group', remark: '', avatarUrl: '',
+            unreadCnt: '10', msgId: 'm10', msgSeq: '10', msgTime: '1700000010',
+            topFlag: 1, topFlagTime: '1700000005', unreadFlag: '1', atType: 2,
+          }],
+        }],
+      })
+      expect(ctx.bridge.getConversation('2001')).toMatchObject({
+        unreadCount: 10, pinned: true, pinnedAt: 1700000005, unreadMark: true,
+        unreadMentions: { count: 1 },
+      })
+
+      // Partial read via onContactUnreadCntUpdate (10 -> 4)
+      ctx.msgHandlers.onContactUnreadCntUpdate?.(new Map([[2, new Map([['2001', {
+        peer: { chatType: 2, peerUid: '2001', guildId: '' },
+        show_unread_cnt: { type: 1, cnt: 4 },
+        atme_unread_cnt: { type: 1, cnt: 2 },
+      }]])]]))
+      await vi.waitFor(() => expect(ctx.events.some((e) => e.type === 'read' && e.unreadCount === 4)).toBe(true))
+
+      // MsgBox mentions carry messageSequences
+      ctx.msgHandlers.onMsgBoxChanged?.([{
+        contact: { chatType: 2, peerUid: '2001', guildId: '' },
+        listOfSpecificEventTypeInfosInMsgBox: [
+          { eventTypeInMsgBox: 1, msgInfos: [{ msgSeq: '8', msgTime: '1700000008' }] },
+          { eventTypeInMsgBox: 2, msgInfos: [{ msgSeq: '9', msgTime: '1700000009' }] },
+        ],
+      }])
+      await vi.waitFor(() => expect(ctx.events.some((e) =>
+        e.type === 'conversation-state' && e.patch.unreadMentions?.messageSequences?.join(',') === '8,9')).toBe(true))
+
+      // Draft update
+      ctx.msgHandlers.onDraftUpdate?.({ chatType: 2, peerUid: '2001' }, [
+        { elementType: 7, elementId: '', replyElement: { replayMsgId: '0', replayMsgSeq: '9', sourceMsgTextElems: [], replyMsgRevokeType: 0, sourceMsgIsIncPic: false, sourceMsgExpired: false } },
+        { elementType: 1, elementId: '', textElement: { content: 'hello draft' } },
+      ], '1700000020')
+      await vi.waitFor(() => expect(ctx.events.some((e) =>
+        e.type === 'conversation-state' && e.patch.draft?.text === 'hello draft' && e.patch.draft?.replyToSeq === '9')).toBe(true))
+
+      // Group mask change emits conversation-state after initial snapshot
+      ctx.f.emitGroupMsgMasks([{ groupCode: '2001', msgMask: GroupMsgMask.RECEIVE }])
+      await vi.waitFor(() => expect(ctx.events.some((e) =>
+        e.type === 'conversation-state' && e.patch.groupMsgMask === GroupMsgMask.RECEIVE)).toBe(true))
+
+      // Block change emits block event
+      ctx.buddyHandlers.onBlockChanged?.(new Map([['uid-bad', true]]))
+      await vi.waitFor(() => expect(ctx.events.some((e) =>
+        e.type === 'block' && e.userId === 'uid-bad' && e.blocked === true)).toBe(true))
+    } finally {
+      await ctx.cleanup()
+    }
+  })
+
+  it('preserves remaining unreadCount on partial markRead and calls setMsgRead for markAll', async () => {
+    const ctx = attachWithListeners()
+    try {
+      const setMsgRead = vi.fn(async () => ({ result: 0, errMsg: 'ok' }))
+      const getBox = vi.fn(async () => ({
+        result: 0,
+        errMsg: 'ok',
+        contactMsgBoxInfos: [{
+          contact: { chatType: 2, peerUid: '3001', guildId: '' },
+          unreadCnt: '3',
+          firstUnreadMsgInfo: { msgSeq: '8', msgTime: '1700000008' },
+        }],
+      }))
+      ;(ctx.f.msg as Record<string, unknown>).setMsgRead = setMsgRead
+      ;(ctx.f.msg as Record<string, unknown>).getABatchOfContactMsgBoxInfo = getBox
+      ctx.recentHandlers.onRecentContactListChanged?.({
+        changedList: [{
+          chatType: 2, peerUid: '3001', peerUin: '3001', peerName: 'G', remark: '', avatarUrl: '',
+          unreadCnt: '10', msgId: 'm10', msgSeq: '10', msgTime: '1700000010',
+        }],
+      })
+      const conv = ctx.bridge.getConversation('3001')
+      const partial = await ctx.bridge.markRead(conv, { messageId: 'm7' })
+      expect(partial).toMatchObject({ ok: true, unreadCount: 3, readMessageId: 'm7', firstUnread: { msgSeq: '8' } })
+      expect(ctx.bridge.getConversation('3001').unreadCount).toBe(3)
+
+      const all = await ctx.bridge.markRead(conv, { markAll: true })
+      expect(setMsgRead).toHaveBeenCalledTimes(1)
+      expect(all).toMatchObject({ ok: true, unreadCount: 0, firstUnread: null })
+      expect(ctx.bridge.getConversation('3001').unreadCount).toBe(0)
+    } finally {
+      await ctx.cleanup()
+    }
+  })
+
+  it('serves v37 state, blocked-users, folders CRUD, and favorite-stickers-changed', async () => {
+    const ctx = attachWithListeners()
+    let categories = [
+      { categoryId: 0, categroyName: '我的好友', buddyList: [{ uid: 'u1', uin: '101', nick: 'A', remark: '', avatarUrl: '', isMsgDisturb: false, isBlock: true }] },
+      { categoryId: 1, categroyName: '同事', buddyList: [{ uid: 'u2', uin: '102', nick: 'B', remark: '', avatarUrl: '', isMsgDisturb: true }] },
+    ]
+    ctx.f.buddy.getBuddyList = vi.fn(async () => {
+      queueMicrotask(() => ctx.buddyHandlers.onBuddyListChange?.(categories))
+      return { result: 0, errMsg: 'ok' }
+    })
+    const setMsgNotify = vi.fn(async () => ({ result: 0, errMsg: 'ok' }))
+    const setContactListTop = vi.fn(async () => ({ result: 0, errMsg: 'ok' }))
+    const setMarkUnreadFlag = vi.fn(async () => ({ result: 0, errMsg: 'ok' }))
+    const setDraft = vi.fn(async () => ({ result: 0, errMsg: 'ok' }))
+    const deleteDraft = vi.fn(async () => ({ result: 0, errMsg: 'ok' }))
+    const addCategory = vi.fn(async (name: string) => {
+      categories = [...categories, { categoryId: 2, categroyName: name, buddyList: [] }]
+      return { result: 0, errMsg: 'ok' }
+    })
+    const renameCategory = vi.fn(async (id: number, name: string) => {
+      categories = categories.map((c) => c.categoryId === id ? { ...c, categroyName: name } : c)
+      return { result: 0, errMsg: 'ok' }
+    })
+    const delCategory = vi.fn(async (id: number) => {
+      const removed = categories.find((c) => c.categoryId === id)
+      categories = categories.filter((c) => c.categoryId !== id)
+      if (removed) categories[0]!.buddyList.push(...removed.buddyList)
+      return { result: 0, errMsg: 'ok' }
+    })
+    const resortCategory = vi.fn(async (items: Array<{ categoryId: number }>) => {
+      const byId = new Map(categories.map((c) => [c.categoryId, c]))
+      categories = items.map((i) => byId.get(i.categoryId)!).filter(Boolean)
+      return { result: 0, errMsg: 'ok' }
+    })
+    const setBatchBuddyCategory = vi.fn(async (uids: string[], targetId: number) => {
+      const moving = categories.flatMap((c) => c.buddyList.filter((b) => uids.includes(b.uid)))
+      categories = categories.map((c) => ({
+        ...c,
+        buddyList: c.categoryId === targetId
+          ? [...c.buddyList.filter((b) => !uids.includes(b.uid)), ...moving]
+          : c.buddyList.filter((b) => !uids.includes(b.uid)),
+      }))
+      return { result: 0, errMsg: 'ok' }
+    })
+    Object.assign(ctx.f.buddy, { setMsgNotify, addCategory, renameCategory, delCategory, resortCategory, setBatchBuddyCategory })
+    Object.assign(ctx.f.recent, { setContactListTop })
+    Object.assign(ctx.f.msg, { setMarkUnreadFlag, setDraft, deleteDraft })
+
+    const server = new QQBridgeServer(ctx.bridge, { port: 0 })
+    await server.start()
+    const base = `http://127.0.0.1:${server.address().port}/v1`
+    try {
+      await expect(fetch(`${base}/blocked-users`).then((r) => r.json())).resolves.toEqual({ userIds: ['u1'] })
+      await expect(fetch(`${base}/folders`).then((r) => r.json())).resolves.toMatchObject({
+        folders: [
+          { id: '0', title: '我的好友', memberIds: ['u1'], system: true },
+          { id: '1', title: '同事', memberIds: ['u2'] },
+        ],
+      })
+
+      const created = await fetch(`${base}/folders`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: '朋友', memberIds: ['u1'] }),
+      }).then((r) => r.json())
+      expect(created.folder).toMatchObject({ id: '2', title: '朋友', memberIds: ['u1'] })
+
+      const updated = await fetch(`${base}/folders/2`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ title: '挚友', memberIds: ['u1'] }),
+      }).then((r) => r.json())
+      expect(updated.folder).toMatchObject({ id: '2', title: '挚友' })
+
+      expect((await fetch(`${base}/folders/reorder`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ folderIds: ['2', '0', '1'] }),
+      })).status).toBe(200)
+      expect(resortCategory).toHaveBeenCalledTimes(1)
+
+      expect((await fetch(`${base}/folders/0`, { method: 'DELETE' })).status).toBe(400)
+      expect((await fetch(`${base}/folders/2`, { method: 'DELETE' })).status).toBe(200)
+
+      const stateResp = await fetch(`${base}/conversations/u1/state`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ muted: true, pinned: true, unreadMark: true, draft: { text: 'hi' } }),
+      })
+      expect(stateResp.status).toBe(200)
+      expect(setMsgNotify).toHaveBeenCalledWith('u1', true)
+      expect(setContactListTop).toHaveBeenCalledWith(true, [expect.objectContaining({ chatType: 1, uid: 'u1' })])
+      expect(setMarkUnreadFlag).toHaveBeenCalledWith({ chatType: 1, peerUid: 'u1', guildId: '' }, true)
+      expect(setDraft).toHaveBeenCalledTimes(1)
+
+      expect((await fetch(`${base}/conversations/u1/state`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ draft: null }),
+      })).status).toBe(200)
+      expect(deleteDraft).toHaveBeenCalledTimes(1)
+    } finally {
+      await server.stop()
+      await ctx.cleanup()
     }
   })
 })

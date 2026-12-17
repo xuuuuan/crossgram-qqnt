@@ -11,6 +11,10 @@ export interface ProfileSimpleInfo {
   remark: string
   avatarUrl: string
   longNick?: string
+  topTime?: string
+  isBlock?: boolean
+  isMsgDisturb?: boolean
+  categoryId?: number
   /** QQNT 6.9.99 起将全局资料字段移至 coreInfo 下。 */
   coreInfo?: {
     nick?: string
@@ -50,6 +54,24 @@ export interface RecentContactInfo {
   msgTime?: string
   senderUid?: string
   senderUin?: string
+  topFlag?: number
+  topFlagTime?: string
+  draftFlag?: number
+  draftTime?: string
+  atType?: number
+  draft?: Array<{
+    elementType: number
+    content?: string
+    custom_content?: string
+  }>
+  isMsgDisturb?: boolean
+  isBlock?: boolean
+  unreadFlag?: string | number
+  nestedChangedList?: RecentContactInfo[]
+  listOfSpecificEventTypeInfosInMsgBox?: Array<{
+    eventTypeInMsgBox: number
+    msgInfos: Array<{ msgSeq: string, msgTime: string }>
+  }>
   abstractContent?: Array<{
     elementType: number
     content?: string
@@ -105,6 +127,8 @@ export interface GroupProfileInfo {
   memberRole?: number
   cmdUinPrivilege?: number
   cmdUinMsgMask?: number
+  isTop?: boolean
+  toppedTimestamp?: string
 }
 
 export interface MsgElement {
@@ -412,6 +436,26 @@ export interface ContactMsgBoxInfo {
     msgTime: string
   }
   unreadCnt?: string
+  listOfSpecificEventTypeInfosInMsgBox?: Array<{
+    eventTypeInMsgBox: number
+    msgInfos: Array<{ msgSeq: string, msgTime: string }>
+  }>
+}
+
+export interface NativeUnreadCountEntry {
+  peer: Contact
+  show_unread_cnt?: { type?: number, cnt?: number }
+  atme_unread_cnt?: { type?: number, cnt?: number }
+  atall_unread_cnt?: { type?: number, cnt?: number }
+  related_to_me_cnt?: number
+  last_related_to_me_type?: number
+}
+
+export interface NativeFriendGroup {
+  categoryId?: number
+  categroyName?: string
+  categoryName?: string
+  buddyList: ProfileSimpleInfo[]
 }
 
 export interface FileTransNotifyInfo {
@@ -528,6 +572,13 @@ export interface KernelMsgService {
   }): unknown
   recallMsg(peer: Contact, msgIds: string[]): Promise<{ result: number, errMsg: string }>
   setSpecificMsgReadAndReport?(peer: Contact, msgId: string): Promise<{ result: number, errMsg: string }>
+  setMsgRead?(peer: Contact): Promise<{ result: number, errMsg: string }>
+  setMarkUnreadFlag?(peer: Contact, marked: boolean): Promise<{ result: number, errMsg: string }> | void
+  setDraft?(peer: Contact, msgElements: MsgElement[]): Promise<{ result: number, errMsg: string }>
+  getDraft?(peer: Contact): Promise<{ result: number, errMsg: string, msgElements?: MsgElement[], draftTime?: string }>
+  deleteDraft?(peer: Contact): Promise<{ result: number, errMsg: string }>
+  getFirstUnreadAtMsg?(peer: Contact): Promise<{ result: number, errMsg: string, atInfoList?: Array<{ atType: number, msgSeq: string }> }>
+  getUnreadCntInfo?(peers: Contact[]): Promise<{ result: number, errMsg: string, unreadCntInfos?: NativeUnreadCountEntry[] }>
   deleteMsg(peer: Contact, msgIds: string[]): Promise<{ result: number, errMsg: string }>
   forwardMsg(msgIds: string[], source: Contact, destinations: Contact[], attrs: Map<number, unknown>): Promise<{ result: number, errMsg: string }>
   multiForwardMsg?(
@@ -743,6 +794,7 @@ export interface KernelRecentService {
     changedList: RecentContactInfo[]
   }
   getRecentContactInfos(): Promise<{ result: number, errMsg: string, relation: RecentContactInfo[] }>
+  setContactListTop?(isTop: boolean, items: Array<{ chatType: number, uin: string, uid: string, groupCode: string }>): Promise<{ result: number, errMsg: string }>
 }
 
 export interface BuddyRequest {
@@ -794,6 +846,14 @@ export interface KernelBuddyService {
   getBuddyRemark?(uids: string[]): Map<string, string>
   getAvatarUrl?(uids: string[], sizeType: number): Map<string, string>
   setBlock?(uid: number, isBlock: boolean): unknown
+  isBlocked?(uid: string): boolean
+  setMsgNotify?(uid: string, noDisturb: boolean): Promise<{ result: number, errMsg: string }>
+  setTop?(uid: string, isTop: boolean): Promise<{ result: number, errMsg: string }>
+  setBatchBuddyCategory?(uids: string[], categoryId: number): Promise<{ result: number, errMsg: string }>
+  addCategory?(name: string): Promise<{ result: number, errMsg: string }>
+  delCategory?(categoryId: number): Promise<{ result: number, errMsg: string }>
+  renameCategory?(categoryId: number, name: string): Promise<{ result: number, errMsg: string }>
+  resortCategory?(items: Array<{ categoryId: number, categroyName: string }>): Promise<{ result: number, errMsg: string }>
 }
 
 export interface KernelProfileService {
@@ -838,6 +898,7 @@ export interface KernelGroupService {
   getGroupDetailInfo?(groupCode: string, source: number): Promise<{ result: number, errMsg: string }>
   getGroupMsgMask?(): Promise<{ result: number, errMsg: string }>
   setGroupMsgMask?(groupCode: string, mask: GroupMsgMask): Promise<{ result: number, errMsg: string }>
+  setTop?(groupCode: string, isTop: boolean): Promise<{ result: number, errMsg: string }>
   /** 设置或取消群管理员（2 普通成员，3 管理员）。 */
   modifyMemberRole?(groupCode: string, uid: string, role: 2 | 3): Promise<{ result: number, errMsg: string }>
   /** 踢出群成员。原生绑定强制校验 4 个参数，`reason` 不可省略。 */

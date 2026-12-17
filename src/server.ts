@@ -6,7 +6,7 @@ import type { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import WebSocket, { WebSocketServer } from 'ws'
 import {
-  PROTOCOL_VERSION, type QQFlashTransferManifest, type QQGroupInvite, type QQMediaLocator, type QQMultiForwardLocator, type QQPokeRequest, type QQSendMediaSpec, type QQStickerReference, type SendManifest,
+  PROTOCOL_VERSION, type QQConversationStateUpdate, type QQFlashTransferManifest, type QQGroupInvite, type QQMediaLocator, type QQMultiForwardLocator, type QQPokeRequest, type QQSendMediaSpec, type QQStickerReference, type SendManifest,
 } from './protocol.js'
 import { GroupMsgMask } from './kernel-types.js'
 import { QQMediaUploadRejectedError } from './upload-protocol.js'
@@ -532,6 +532,48 @@ export class QQBridgeServer {
       return
     }
 
+    const conversationStateMatch = /^\/v1\/conversations\/([^/]+)\/state$/.exec(path)
+    if (request.method === 'POST' && conversationStateMatch) {
+      const id = decodeURIComponent(conversationStateMatch[1])
+      const body = await readJson<QQConversationStateUpdate>(request)
+      if (!body || typeof body !== 'object') {
+        json(response, 400, { error: 'state patch body must be an object' })
+        return
+      }
+      if (body.groupMsgMask !== undefined) {
+        const validMasks = new Set<number>([
+          GroupMsgMask.UNSPECIFIED, GroupMsgMask.NOTIFY, GroupMsgMask.ASSISTANT, GroupMsgMask.SHIELD, GroupMsgMask.RECEIVE,
+        ])
+        if (typeof body.groupMsgMask !== 'number' || !validMasks.has(body.groupMsgMask)) {
+          json(response, 400, { error: 'groupMsgMask must be one of 0, 1, 2, 3, 4' })
+          return
+        }
+      }
+      if (body.muted !== undefined && typeof body.muted !== 'boolean') {
+        json(response, 400, { error: 'muted must be boolean' })
+        return
+      }
+      if (body.pinned !== undefined && typeof body.pinned !== 'boolean') {
+        json(response, 400, { error: 'pinned must be boolean' })
+        return
+      }
+      if (body.unreadMark !== undefined && typeof body.unreadMark !== 'boolean') {
+        json(response, 400, { error: 'unreadMark must be boolean' })
+        return
+      }
+      try {
+        const conversation = await this.bridge.updateConversationState(id, body)
+        log('info', `HTTP API update conversation state id=${requestId} conversation=${conversation.id} keys=${Object.keys(body).join(',')}`)
+        json(response, 200, { ok: true, conversation })
+      } catch (error) {
+        const message = errorMessage(error)
+        if (/not ready|unavailable|expose/i.test(message)) json(response, 503, { error: message })
+        else if (/only supported|invalid/i.test(message)) json(response, 400, { error: message })
+        else json(response, 502, { error: message })
+      }
+      return
+    }
+
     const memberRoleMatch = /^\/v1\/conversations\/([^/]+)\/members\/([^/]+)\/role$/.exec(path)
     if (request.method === 'POST' && memberRoleMatch) {
       const conversation = this.bridge.getConversation(decodeURIComponent(memberRoleMatch[1]))
@@ -756,6 +798,83 @@ export class QQBridgeServer {
       json(response, 200, { ok: true, userId, blocked: body.blocked })
       return
     }
+    if (request.method === 'GET' && path === '/v1/blocked-users') {
+      const userIds = await this.bridge.getBlockedUsers()
+      json(response, 200, { userIds })
+      return
+    }
+    if (request.method === 'GET' && path === '/v1/folders') {
+      const folders = await this.bridge.getFolders()
+      json(response, 200, { folders })
+      return
+    }
+    if (request.method === 'POST' && path === '/v1/folders/reorder') {
+      const body = await readJson<{ folderIds?: unknown }>(request)
+      if (!Array.isArray(body?.folderIds) || !body.folderIds.every((item) => typeof item === 'string')) {
+        json(response, 400, { error: 'folderIds must be an array of strings' })
+        return
+      }
+      try {
+        await this.bridge.reorderFolders(body.folderIds)
+        json(response, 200, { ok: true })
+      } catch (error) {
+        const message = errorMessage(error)
+        json(response, /not ready|unavailable|expose/i.test(message) ? 503 : 502, { error: message })
+      }
+      return
+    }
+    if (request.method === 'POST' && path === '/v1/folders') {
+      const body = await readJson<{ title?: unknown, memberIds?: unknown }>(request)
+      if (typeof body?.title !== 'string' || !body.title.trim()) {
+        json(response, 400, { error: 'folder title is required' })
+        return
+      }
+      const memberIds = Array.isArray(body.memberIds) ? body.memberIds.filter((item): item is string => typeof item === 'string') : []
+      try {
+        const folder = await this.bridge.upsertFolder({ title: body.title, memberIds })
+        json(response, 200, { folder })
+      } catch (error) {
+        const message = errorMessage(error)
+        if (/not ready|unavailable|expose/i.test(message)) json(response, 503, { error: message })
+        else if (/required|invalid|not found/i.test(message)) json(response, 400, { error: message })
+        else json(response, 502, { error: message })
+      }
+      return
+    }
+    const folderMatch = /^\/v1\/folders\/([^/]+)$/.exec(path)
+    if (folderMatch && request.method === 'PUT') {
+      const id = decodeURIComponent(folderMatch[1])
+      const body = await readJson<{ title?: unknown, memberIds?: unknown }>(request)
+      if (typeof body?.title !== 'string' || !body.title.trim()) {
+        json(response, 400, { error: 'folder title is required' })
+        return
+      }
+      const memberIds = Array.isArray(body.memberIds) ? body.memberIds.filter((item): item is string => typeof item === 'string') : []
+      try {
+        const folder = await this.bridge.upsertFolder({ id, title: body.title, memberIds })
+        json(response, 200, { folder })
+      } catch (error) {
+        const message = errorMessage(error)
+        if (/not ready|unavailable|expose/i.test(message)) json(response, 503, { error: message })
+        else if (/not found/i.test(message)) json(response, 404, { error: message })
+        else if (/required|invalid/i.test(message)) json(response, 400, { error: message })
+        else json(response, 502, { error: message })
+      }
+      return
+    }
+    if (folderMatch && request.method === 'DELETE') {
+      const id = decodeURIComponent(folderMatch[1])
+      try {
+        await this.bridge.deleteFolder(id)
+        json(response, 200, { ok: true })
+      } catch (error) {
+        const message = errorMessage(error)
+        if (/not ready|unavailable|expose/i.test(message)) json(response, 503, { error: message })
+        else if (/cannot be deleted|invalid/i.test(message)) json(response, 400, { error: message })
+        else json(response, 502, { error: message })
+      }
+      return
+    }
     if (request.method === 'POST' && path === '/v1/messages/get') {
       const body = await readJson<{ conversationId: string, messageId: string }>(request)
       const message = await this.bridge.getMessage(
@@ -925,10 +1044,13 @@ export class QQBridgeServer {
       return
     }
     if (request.method === 'POST' && path === '/v1/messages/read') {
-      const body = await readJson<{ conversationId: string, messageId: string }>(request)
-      await this.bridge.markRead(this.bridge.getConversation(body.conversationId), body.messageId)
-      log('info', `HTTP API mark read id=${requestId} conversation=${body.conversationId} message=${body.messageId}`)
-      json(response, 200, { ok: true })
+      const body = await readJson<{ conversationId: string, messageId?: string, markAll?: boolean }>(request)
+      const result = await this.bridge.markRead(this.bridge.getConversation(body.conversationId), {
+        messageId: body.messageId,
+        markAll: body.markAll,
+      })
+      log('info', `HTTP API mark read id=${requestId} conversation=${body.conversationId} message=${body.messageId ?? ''} markAll=${Boolean(body.markAll)} unread=${result.unreadCount ?? ''}`)
+      json(response, 200, result)
       return
     }
     if (request.method === 'POST' && path === '/v1/reactions/asset') {
