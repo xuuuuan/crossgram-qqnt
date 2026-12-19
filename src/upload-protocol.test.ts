@@ -476,12 +476,86 @@ describe('direct QQ upload protocol', () => {
       { kind: 'text', text: 'ok' },
     ], { clientSequence: 1n, random: 2 })
     const decoded = fromBinary(generated.SendMessageRequestSchema, request.payload)
-    const source = decoded.body?.richText?.elements[0]?.source
+    const elems = decoded.body?.richText?.elements ?? []
+    expect(elems).toHaveLength(2)
+    const source = elems[0]?.source
     expect(source?.flag).toBe(0)
     expect(source?.reserve?.oriMsgType).toBe(2)
     expect(source?.elems).toHaveLength(2)
     expect(source?.elems[0]?.text?.text).toBe('quoted text')
     expect(source?.elems[1]?.face?.index).toBe(14)
+  })
+
+  it('prepends the structural reply mention in group replies that also contain a user mention', () => {
+    const request = encodeDirectMessageRequest(2, '280405790', '280405790', [
+      { kind: 'reply', reply: {
+        messageId: '7720867236045020740',
+        sequence: '857686',
+        senderUin: '1684734774',
+        senderUid: 'u_anillc',
+        senderName: 'Anillc',
+        elems: [create(generated.ElemSchema, { text: { text: 'https://github.com/kevinlinxc/badapple-in-an-emoji' } })],
+      } },
+      { kind: 'mention', text: '@橘宝', userUid: 'u__iTk3Im8Cl9xUyJ6bUuC1Q', userUin: '3889004415' },
+      { kind: 'text', text: ' 做成一个我打开就能看的网页' },
+    ], { clientSequence: 10001n, random: 2 })
+    const decoded = fromBinary(generated.SendMessageRequestSchema, request.payload)
+    const elems = decoded.body?.richText?.elements ?? []
+    expect(elems).toHaveLength(4)
+    expect(elems[0]?.source?.originalSequences).toEqual([857686])
+    expect(elems[1]?.text?.text).toBe('@Anillc ')
+    const structuralMentionBytes = elems[1]?.text?.mention ?? new Uint8Array()
+    expect(Buffer.from(structuralMentionBytes).toString('hex')).toContain('20002800')
+    expect(fromBinary(generated.MentionExtraSchema, structuralMentionBytes)).toMatchObject({
+      type: 2, uin: 0, field5: 0, uid: 'u_anillc',
+    })
+    expect(elems[2]?.text?.text).toBe('@橘宝')
+    expect(fromBinary(generated.MentionExtraSchema, elems[2]!.text!.mention)).toMatchObject({
+      type: 2, uin: 3889004415, field5: 0, uid: 'u__iTk3Im8Cl9xUyJ6bUuC1Q',
+    })
+    expect(elems[3]?.text?.text).toBe(' 做成一个我打开就能看的网页')
+
+    // 已有 `@` 前缀、缺少昵称回退 UIN、@全体成员、以及无 senderUid / 私聊的边界行为。
+    const prefixed = fromBinary(
+      generated.SendMessageRequestSchema,
+      encodeDirectMessageRequest(2, '280405790', '280405790', [
+        { kind: 'reply', reply: { messageId: '1', sequence: '2', senderUid: 'u_a', senderName: '@Alice' } },
+        { kind: 'mention', text: '@全体成员', userUid: 'all', all: true },
+      ], { clientSequence: 10002n, random: 3 }).payload,
+    ).body?.richText?.elements ?? []
+    expect(prefixed).toHaveLength(3)
+    expect(prefixed[1]?.text?.text).toBe('@Alice ')
+    expect(fromBinary(generated.MentionExtraSchema, prefixed[2]!.text!.mention)).toMatchObject({
+      type: 1, uid: 'all',
+    })
+
+    const uinFallback = fromBinary(
+      generated.SendMessageRequestSchema,
+      encodeDirectMessageRequest(2, '280405790', '280405790', [
+        { kind: 'reply', reply: { messageId: '1', sequence: '2', senderUid: 'u_a', senderUin: '12345' } },
+        { kind: 'mention', text: '@Bob', userUid: 'u_b', userUin: '67890' },
+      ], { clientSequence: 10003n, random: 4 }).payload,
+    ).body?.richText?.elements ?? []
+    expect(uinFallback).toHaveLength(3)
+    expect(uinFallback[1]?.text?.text).toBe('@12345 ')
+
+    const missingUid = fromBinary(
+      generated.SendMessageRequestSchema,
+      encodeDirectMessageRequest(2, '280405790', '280405790', [
+        { kind: 'reply', reply: { messageId: '1', sequence: '2', senderUin: '12345' } },
+        { kind: 'mention', text: '@Bob', userUid: 'u_b', userUin: '67890' },
+      ], { clientSequence: 10004n, random: 5 }).payload,
+    ).body?.richText?.elements ?? []
+    expect(missingUid).toHaveLength(2)
+
+    const privateReply = fromBinary(
+      generated.SendMessageRequestSchema,
+      encodeDirectMessageRequest(1, 'u_friend', '42', [
+        { kind: 'reply', reply: { messageId: '1', sequence: '2', senderUid: 'u_friend', senderName: 'Friend' } },
+        { kind: 'mention', text: '@Bob', userUid: 'u_b', userUin: '67890' },
+      ], { clientSequence: 10005n, random: 6 }).payload,
+    ).body?.richText?.elements ?? []
+    expect(privateReply).toHaveLength(2)
   })
 
   it('converts QQNT MsgElements into reply snapshot elements with placeholders for media', () => {

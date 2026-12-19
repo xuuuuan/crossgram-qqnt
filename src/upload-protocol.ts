@@ -146,6 +146,7 @@ export interface DirectReplySpec {
   clientSequence?: string
   senderUin?: string
   senderUid?: string
+  senderName?: string
   receiverUid?: string
   time?: number
   /** 被引用消息的元素快照；QQ 官方 bot 网关靠它生成 msg_elements。 */
@@ -959,12 +960,13 @@ export function encodeDirectMessageRequest(
     : chatType === 2
       ? { group: { groupUin: BigInt(numericPeer(peerUin || peerUid)) } }
       : { c2c: { peerUin: BigInt(numericUin(peerUin, 'QQ private peer')), peerUid } }
+  const includeReplyMention = chatType === 2 && parts.some((part) => part.kind === 'mention')
   const body = privateFile
     ? { privateFile: privateFileContent(
         privateFile.spec, privateFile.upload, options.selfUid!, peerUid,
         options.nowSeconds ?? Math.floor(Date.now() / 1000),
       ) }
-    : { richText: { elements: parts.flatMap((part) => directMessageElements(part, chatType)) } }
+    : { richText: { elements: parts.flatMap((part) => directMessageElements(part, chatType, includeReplyMention)) } }
   return {
     command: 'MessageSvc.PbSendMsg',
     payload: binary(pb.SendMessageRequestSchema, {
@@ -991,7 +993,11 @@ export function decodeDirectMessageResponse(payload: Uint8Array): DirectMessageS
   }
 }
 
-function directMessageElements(part: DirectMessagePart, chatType: 1 | 2): pb.Elem[] {
+function directMessageElements(
+  part: DirectMessagePart,
+  chatType: 1 | 2,
+  includeReplyMention = false,
+): pb.Elem[] {
   if (part.kind === 'text') {
     return part.text ? [create(pb.ElemSchema, { text: { text: part.text } })] : []
   }
@@ -1018,7 +1024,7 @@ function directMessageElements(part: DirectMessagePart, chatType: 1 | 2): pb.Ele
       height: part.face.height ?? 300, reserve: { field8: 1 },
     } })]
   }
-  if (part.kind === 'reply') return [directReplyElement(part.reply, chatType)]
+  if (part.kind === 'reply') return directReplyElements(part.reply, chatType, includeReplyMention)
   if (part.kind === 'image') {
     const elements: pb.Elem[] = []
     if (part.upload.compatQMsg) {
@@ -1058,6 +1064,35 @@ function directFaceElement(face: DirectFaceSpec): pb.Elem {
     payload: binary(pb.SmallFaceExtraSchema, { faceId: face.faceId, preview: '', preview2: '' }),
     businessType: 1,
   } })
+}
+
+function directReplyElements(
+  reply: DirectReplySpec,
+  chatType: 1 | 2,
+  includeReplyMention: boolean,
+): pb.Elem[] {
+  const elements = [directReplyElement(reply, chatType)]
+  // 群聊引用与用户 `@` 并存时，QQNT 会把紧跟在 `SourceMsg` 后的第一个提及当成引用结构占位并吞掉
+  // （连带吃掉后续文本开头的空格），且服务端不会触发该用户的 `@` 提醒。
+  // 补发与官方一致的引用结构提及（type=2, uin=0, uid=被引用者 UID），让 QQNT 只消费占位、保留真实 `@`。
+  if (chatType === 2 && includeReplyMention && reply.senderUid) {
+    const label = reply.senderName?.trim() || reply.senderUin?.trim() || ''
+    const text = label
+      ? (label.startsWith('@') ? `${label} ` : `@${label} `)
+      : '@ '
+    elements.push(create(pb.ElemSchema, {
+      text: {
+        text,
+        mention: binary(pb.MentionExtraSchema, {
+          type: 2,
+          uin: 0,
+          field5: 0,
+          uid: reply.senderUid,
+        }),
+      },
+    }))
+  }
+  return elements
 }
 
 function directReplyElement(reply: DirectReplySpec, chatType: 1 | 2): pb.Elem {

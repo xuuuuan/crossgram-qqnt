@@ -25,7 +25,7 @@ import {
 import { encodePtt } from './silk-audio.js'
 import {
   GroupReactionNotifySchema, HttpConnResponseSchema, ImageMsgInfoBodySchema, ImageMsgInfoSchema,
-  ImageUploadRequestSchema, ImageUploadResponseSchema, OidbEnvelopeSchema,
+  ImageUploadRequestSchema, ImageUploadResponseSchema, MentionExtraSchema, OidbEnvelopeSchema,
   PushMessageEnvelopeSchema, SendMessageRequestSchema, SendMessageResponseSchema,
 } from './generated/qqnt/packet_pb.js'
 
@@ -1801,6 +1801,225 @@ describe('QQKernelBridge', () => {
     }
   })
 
+  it('waits for in-flight PbSendMsg sequence when early onRecvMsg text differs, claiming origin before dispatch', async () => {
+    const f = fixture()
+    f.recent.getRecentContactInfos.mockResolvedValue({
+      result: 0, errMsg: '', relation: [{
+        chatType: 2, peerUid: '280405790', peerUin: '280405790', peerName: 'Koishi On Topic',
+        remark: '', avatarUrl: '', unreadCnt: '0', msgId: 'top-msg', msgTime: '1797655040',
+        senderUid: 'u_other', senderUin: '1240148332', abstractContent: [],
+      }],
+    })
+    const nowSeconds = String(Math.floor(Date.now() / 1000))
+    const echoedRecord: MsgRecord = {
+      ...f.message,
+      chatType: 2, peerUid: '280405790', peerUin: '280405790', peerName: 'Koishi On Topic',
+      msgId: '7720869797315634216', msgSeq: '857688', msgTime: nowSeconds,
+      sendType: 1, senderUid: 'self', senderUin: '10000', sendStatus: 2,
+      elements: [{ elementType: 1, elementId: 't1', textElement: { content: '做成一个我打开就能看的网页' } }],
+    }
+    let releaseSend!: (value: { sequence: bigint, clientSequence: bigint, sendTime: number }) => void
+    const sendStarted = new Promise<void>((resolve) => {
+      f.protocolSend.mockImplementationOnce(() => {
+        resolve()
+        return new Promise((done) => { releaseSend = done })
+      })
+    })
+    f.msg.getMsgsBySeqAndCount.mockResolvedValue({ result: 0, errMsg: '', msgList: [] })
+    f.msg.getLatestDbMsgs.mockResolvedValue({ result: 0, errMsg: '', msgList: [] })
+
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+    try {
+      await bridge.getDialogs()
+      const subscription = bridge.subscribe()
+      const iterator = subscription[Symbol.asyncIterator]()
+
+      const sendPromise = bridge.send({
+        conversationId: '280405790',
+        originRequestId: 'origin-early-echo-857688',
+        textParts: [{
+          type: 'text',
+          text: '@橘宝 做成一个我打开就能看的网页',
+          entities: [{ type: 'mention', offset: 0, length: 3, userId: 'u__iTk3Im8Cl9xUyJ6bUuC1Q', numericId: '3889004415' }],
+        }],
+      }, Readable.from([]))
+      await sendStarted
+
+      // onRecvMsg 抢在 MessageSvc.PbSendMsg 返回 sequence 之前到达，且 QQ 改写了正文。
+      const emitPromise = f.emitMessages([echoedRecord])
+      let emittedBeforeSequence = false
+      const eventPromise = iterator.next().then((event) => {
+        emittedBeforeSequence = true
+        return event
+      })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(emittedBeforeSequence).toBe(false)
+
+      // 37ms 后 PbSendMsg 返回 sequence=857688；onMessages 应按序号精确认领并带 originRequestId 下发。
+      releaseSend({ sequence: 857688n, clientSequence: 0n, sendTime: Number(nowSeconds) })
+      const [sent, event] = await Promise.all([sendPromise, eventPromise])
+      await emitPromise
+      bridge.unsubscribe(subscription)
+
+      expect(sent).toMatchObject({
+        id: '7720869797315634216',
+        msgSeq: '857688',
+        originRequestId: 'origin-early-echo-857688',
+      })
+      expect(event.value).toMatchObject({
+        type: 'message',
+        message: {
+          id: '7720869797315634216',
+          originRequestId: 'origin-early-echo-857688',
+        },
+      })
+      expect(f.msg.getMsgsBySeqAndCount).not.toHaveBeenCalled()
+    } finally {
+      bridge.detach()
+    }
+  })
+
+  it('does not claim an unrelated outgoing message from another client while waiting for PbSendMsg sequence', async () => {
+    const f = fixture()
+    f.recent.getRecentContactInfos.mockResolvedValue({
+      result: 0, errMsg: '', relation: [{
+        chatType: 2, peerUid: '280405790', peerUin: '280405790', peerName: 'Koishi On Topic',
+        remark: '', avatarUrl: '', unreadCnt: '0', msgId: 'top-msg', msgTime: '1797655040',
+        senderUid: 'self', senderUin: '10000', abstractContent: [],
+      }],
+    })
+    const nowSeconds = String(Math.floor(Date.now() / 1000))
+    const phoneRecord: MsgRecord = {
+      ...f.message,
+      chatType: 2, peerUid: '280405790', peerUin: '280405790', peerName: 'Koishi On Topic',
+      msgId: 'phone-857688', msgSeq: '857688', msgTime: nowSeconds,
+      sendType: 1, senderUid: 'self', senderUin: '10000', sendStatus: 2,
+      elements: [{ elementType: 1, elementId: 't1', textElement: { content: '手机 QQ 发的' } }],
+    }
+    const bridgeRecord: MsgRecord = {
+      ...phoneRecord,
+      msgId: 'bridge-857689', msgSeq: '857689',
+      elements: [{ elementType: 1, elementId: 't2', textElement: { content: '规范化后的正文' } }],
+    }
+    let releaseSend!: (value: { sequence: bigint, clientSequence: bigint, sendTime: number }) => void
+    const sendStarted = new Promise<void>((resolve) => {
+      f.protocolSend.mockImplementationOnce(() => {
+        resolve()
+        return new Promise((done) => { releaseSend = done })
+      })
+    })
+    f.msg.getMsgsBySeqAndCount.mockResolvedValue({ result: 0, errMsg: '', msgList: [] })
+    f.msg.getLatestDbMsgs.mockResolvedValue({ result: 0, errMsg: '', msgList: [] })
+
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+    try {
+      await bridge.getDialogs()
+      const subscription = bridge.subscribe()
+      const iterator = subscription[Symbol.asyncIterator]()
+
+      const sendPromise = bridge.send({
+        conversationId: '280405790', text: '原始正文', originRequestId: 'origin-857689',
+      }, Readable.from([]))
+      await sendStarted
+
+      const phoneEmit = f.emitMessages([phoneRecord])
+      releaseSend({ sequence: 857689n, clientSequence: 0n, sendTime: Number(nowSeconds) })
+      await phoneEmit
+      const firstEvent = await iterator.next()
+      expect(firstEvent.value).toMatchObject({
+        type: 'message',
+        message: { id: 'phone-857688' },
+      })
+      expect((firstEvent.value as { message?: { originRequestId?: string } }).message?.originRequestId).toBeUndefined()
+
+      await f.emitMessages([bridgeRecord])
+      const [sent, secondEvent] = await Promise.all([sendPromise, iterator.next()])
+      bridge.unsubscribe(subscription)
+
+      expect(sent).toMatchObject({ id: 'bridge-857689', msgSeq: '857689', originRequestId: 'origin-857689' })
+      expect(secondEvent.value).toMatchObject({
+        type: 'message',
+        message: { id: 'bridge-857689', originRequestId: 'origin-857689' },
+      })
+    } finally {
+      bridge.detach()
+    }
+  })
+
+  it('confirms a finalized exact-sequence match in pollSentMessage even when QQ rewrites the text', async () => {
+    const f = fixture()
+    f.recent.getRecentContactInfos.mockResolvedValue({
+      result: 0, errMsg: '', relation: [{
+        chatType: 2, peerUid: '280405790', peerUin: '280405790', peerName: 'Koishi On Topic',
+        remark: '', avatarUrl: '', unreadCnt: '0', msgId: 'top-msg', msgTime: '1797655040',
+        senderUid: 'self', senderUin: '10000', abstractContent: [],
+      }],
+    })
+    const nowSeconds = String(Math.floor(Date.now() / 1000))
+    const staleRecord: MsgRecord = {
+      ...f.message,
+      chatType: 2, peerUid: '280405790', peerUin: '280405790', peerName: 'Koishi On Topic',
+      msgId: 'stale-857687', msgSeq: '857687', msgTime: nowSeconds,
+      sendType: 1, senderUid: 'self', senderUin: '10000', sendStatus: 2,
+      elements: [{ elementType: 1, elementId: 't0', textElement: { content: '前一条' } }],
+    }
+    const rewrittenGroupRecord: MsgRecord = {
+      ...staleRecord,
+      msgId: 'rewritten-857688', msgSeq: '857688',
+      elements: [{ elementType: 1, elementId: 't1', textElement: { content: '做成一个我打开就能看的网页' } }],
+    }
+    const rewrittenFallbackRecord: MsgRecord = {
+      ...staleRecord,
+      msgId: 'rewritten-857689', msgSeq: '857689',
+      elements: [{ elementType: 1, elementId: 't2', textElement: { content: '过滤后的 ***' } }],
+    }
+    f.protocolSend
+      .mockResolvedValueOnce({ sequence: 857688n, clientSequence: 0n, sendTime: Number(nowSeconds) })
+      .mockResolvedValueOnce({ sequence: 857689n, clientSequence: 0n, sendTime: Number(nowSeconds) })
+    f.msg.getMsgsBySeqAndCount
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [staleRecord] })
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [rewrittenGroupRecord] })
+      .mockResolvedValue({ result: 0, errMsg: '', msgList: [staleRecord] })
+    f.msg.getLatestDbMsgs
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [staleRecord] })
+      .mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [rewrittenFallbackRecord, staleRecord] })
+
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+    try {
+      await bridge.getDialogs()
+      const firstSent = await bridge.send({
+        conversationId: '280405790',
+        originRequestId: 'origin-poll-seq-857688',
+        textParts: [{
+          type: 'text',
+          text: '@橘宝 做成一个我打开就能看的网页',
+          entities: [{ type: 'mention', offset: 0, length: 3, userId: 'u__iTk3Im8Cl9xUyJ6bUuC1Q', numericId: '3889004415' }],
+        }],
+      }, Readable.from([]))
+      expect(firstSent).toMatchObject({
+        id: 'rewritten-857688',
+        msgSeq: '857688',
+        originRequestId: 'origin-poll-seq-857688',
+      })
+
+      const secondSent = await bridge.send({
+        conversationId: '280405790',
+        originRequestId: 'origin-poll-db-857689',
+        text: '过滤前的原文',
+      }, Readable.from([]))
+      expect(secondSent).toMatchObject({
+        id: 'rewritten-857689',
+        msgSeq: '857689',
+        originRequestId: 'origin-poll-db-857689',
+      })
+    } finally {
+      bridge.detach()
+    }
+  })
+
   it('loads the authoritative self profile before exposing the account and keeps it stable', async () => {
     const f = fixture()
     f.setProfile({
@@ -2545,6 +2764,44 @@ describe('QQKernelBridge', () => {
       messageId: 'real-group-571', sequence: '571', senderUin: '1715311957', senderUid: 'u_sender',
     })
     expect(reply.reply.elems?.map((item) => item.text?.text)).toEqual(['see this ', '[图片]'])
+  })
+
+  it('populates reply senderName, resolves missing reply senderUid from UIN, and maps mention-all entities', async () => {
+    const f = fixture()
+    const target: MsgRecord = {
+      ...f.message,
+      msgId: 'group-88', msgSeq: '88', chatType: 2, peerUid: '280405790', peerUin: '280405790',
+      senderUid: '', senderUin: '1715311957', sendMemberName: 'GroupCardAnillc', sendNickName: 'Anillc', sendRemarkName: '',
+      elements: [{ elementType: 1, elementId: 'e1', textElement: { content: 'hello' } }],
+    }
+    f.msg.getMsgsByMsgId.mockResolvedValueOnce({ result: 0, errMsg: '', msgList: [target] })
+    const bridge = new QQKernelBridge()
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+    await bridge.resolveConversation(2, '280405790')
+
+    await bridge.send({
+      conversationId: '2:280405790',
+      replyToId: 'group-88',
+      textParts: [{
+        type: 'text',
+        text: '@全体成员 看这里',
+        entities: [{ type: 'mention-all', offset: 0, length: 5 }],
+      }],
+    }, Readable.from([]))
+
+    const parts = f.protocolSend.mock.calls.at(-1)?.[3] ?? []
+    expect(parts[0]).toMatchObject({
+      kind: 'reply',
+      reply: {
+        messageId: 'group-88',
+        sequence: '88',
+        senderUin: '1715311957',
+        senderUid: 'uid-1715311957',
+        senderName: 'GroupCardAnillc',
+      },
+    })
+    expect(parts[1]).toEqual({ kind: 'mention', text: '@全体成员', userUid: 'all', all: true })
+    expect(parts[2]).toEqual({ kind: 'text', text: ' 看这里' })
   })
 
   it('keeps reply sequence hint when neither msgId nor seq lookup returns a source record', async () => {
@@ -12116,6 +12373,183 @@ describe('QQBridgeServer', () => {
       '[图片]',
     ])
     expect(elems[1]?.text?.text).toBe('reply via http')
+  })
+
+  it('E2E: preserves leading mention on group reply over HTTP + WebSocket and attaches originRequestId when onRecvMsg races ahead of PbSendMsg', async () => {
+    const f = fixture()
+    f.protocolSend.mockRestore()
+    const sentPackets: Array<{ command: string, payload: Buffer }> = []
+    const nowSeconds = String(Math.floor(Date.now() / 1000))
+    const quotedRecord: MsgRecord = {
+      ...f.message,
+      msgId: '7720867236045020740', msgSeq: '857686', chatType: 2,
+      peerUid: '280405790', peerUin: '280405790', peerName: 'Koishi On Topic',
+      senderUid: 'u_anillc', senderUin: '1684734774',
+      sendMemberName: 'Anillc', sendNickName: 'Anillc', sendRemarkName: '',
+      sendType: 0, sendStatus: 2, msgTime: String(Number(nowSeconds) - 600),
+      elements: [{ elementType: 1, elementId: 'q1', textElement: { content: 'https://github.com/kevinlinxc/badapple-in-an-emoji' } }],
+    }
+    const echoedRecord: MsgRecord = {
+      ...f.message,
+      msgId: '7720869797315634216', msgSeq: '857688', chatType: 2,
+      peerUid: '280405790', peerUin: '280405790', peerName: 'Koishi On Topic',
+      senderUid: 'self', senderUin: '10000', sendType: 1, sendStatus: 2,
+      msgTime: nowSeconds,
+      elements: [
+        {
+          elementType: 7, elementId: 'r1', replyElement: {
+            replayMsgId: '7720867236045020740', replayMsgSeq: '857686',
+            sourceMsgTextElems: [], replyMsgRevokeType: 0,
+            sourceMsgIsIncPic: false, sourceMsgExpired: false,
+          },
+        },
+        {
+          elementType: 1, elementId: 'm1', textElement: {
+            content: '@橘宝', atType: 2, atUid: '3889004415', atTinyId: '', atNtUid: 'u__iTk3Im8Cl9xUyJ6bUuC1Q',
+          },
+        },
+        { elementType: 1, elementId: 't1', textElement: { content: ' 做成一个我打开就能看的网页' } },
+      ],
+    }
+    const rewrittenEchoRecord: MsgRecord = {
+      ...echoedRecord,
+      msgId: '7720870061950824812', msgSeq: '857689',
+      elements: [
+        echoedRecord.elements[0]!,
+        { elementType: 1, elementId: 't2', textElement: { content: '做成一个我打开就能看的网页' } },
+      ],
+    }
+    f.msg.getMsgsByMsgId.mockImplementation(async (_peer, ids) => ({
+      result: 0, errMsg: '', msgList: ids.includes('7720867236045020740') ? [quotedRecord] : [],
+    }))
+    f.msg.getMsgsBySeqAndCount.mockResolvedValue({ result: 0, errMsg: '', msgList: [] })
+    f.msg.getLatestDbMsgs.mockResolvedValue({ result: 0, errMsg: '', msgList: [] })
+
+    let releaseSecondPacket!: () => void
+    const sendPacket = vi.fn(async (command: string, payload: Buffer) => {
+      const attempt = sentPackets.length + 1
+      sentPackets.push({ command, payload: Buffer.from(payload) })
+      if (attempt === 1) {
+        queueMicrotask(() => void f.emitMessages([echoedRecord]))
+        return {
+          result: 0, errMsg: '',
+          rspbuffer: Buffer.from(toBinary(SendMessageResponseSchema, create(SendMessageResponseSchema, {
+            result: 0, sendTime: Number(nowSeconds), sequence: 857688n, clientSequence: 0n,
+          }))),
+        }
+      }
+      // 第二次发送模拟真实竞态：onRecvMsg 早于 PbSendMsg 回包到达且正文与期望不一致。
+      queueMicrotask(() => void f.emitMessages([rewrittenEchoRecord]))
+      await new Promise<void>((resolve) => { releaseSecondPacket = resolve })
+      return {
+        result: 0, errMsg: '',
+        rspbuffer: Buffer.from(toBinary(SendMessageResponseSchema, create(SendMessageResponseSchema, {
+          result: 0, sendTime: Number(nowSeconds), sequence: 857689n, clientSequence: 0n,
+        }))),
+      }
+    })
+    Object.assign(f.msg, { sendSsoCmdReqByContend: sendPacket })
+    const bridge = new QQKernelBridge({ packetClient: { addon: packetAddonFixture() } })
+    bridge.attach(f.kernel, f.session, { selfUin: '10000', selfUid: 'self', userPath: '/tmp' })
+    await bridge.resolveConversation(2, '280405790')
+    server = new QQBridgeServer(bridge, { port: 0 })
+    await server.start()
+    const base = `http://127.0.0.1:${server.address().port}/v1`
+    const socket = new WebSocket(`${base.replace('http:', 'ws:')}/events/ws`)
+    await once(socket, 'open')
+    const receiveFrame = () => new Promise<{
+      event: { type: string, message?: { id: string, msgSeq?: string, originRequestId?: string, parts?: Array<{ type: string, text?: string }> } }
+    }>((resolve) => {
+      socket.once('message', (raw) => resolve(JSON.parse(raw.toString())))
+    })
+
+    try {
+      const firstFramePromise = receiveFrame()
+      const firstManifest = Buffer.from(JSON.stringify({
+        conversationId: '2:280405790',
+        replyToId: '7720867236045020740',
+        replyToSequence: '857686',
+        originRequestId: 'http-reply-mention-857688',
+        parts: [{
+          type: 'text',
+          text: '@橘宝 做成一个我打开就能看的网页',
+          entities: [{ type: 'mention', offset: 0, length: 3, userId: 'u__iTk3Im8Cl9xUyJ6bUuC1Q', numericId: '3889004415' }],
+        }],
+      })).toString('base64url')
+      const firstResponse = await fetch(`${base}/messages`, {
+        method: 'POST',
+        headers: { 'x-qqnt-manifest': firstManifest },
+        body: new Uint8Array(),
+      })
+      expect(firstResponse.status, await firstResponse.clone().text()).toBe(200)
+      await expect(firstResponse.json()).resolves.toMatchObject({
+        id: '7720869797315634216',
+        msgSeq: '857688',
+        replyToId: '7720867236045020740',
+        originRequestId: 'http-reply-mention-857688',
+      })
+      const firstFrame = await firstFramePromise
+      expect(firstFrame.event).toMatchObject({
+        type: 'message',
+        message: {
+          id: '7720869797315634216',
+          originRequestId: 'http-reply-mention-857688',
+        },
+      })
+
+      const decoded = fromBinary(SendMessageRequestSchema, sentPackets[0]!.payload)
+      const elems = decoded.body?.richText?.elements ?? []
+      expect(elems).toHaveLength(4)
+      expect(elems[0]?.source?.originalSequences).toEqual([857686])
+      expect(elems[1]?.text?.text).toBe('@Anillc ')
+      expect(fromBinary(MentionExtraSchema, elems[1]!.text!.mention)).toMatchObject({
+        type: 2, uin: 0, field5: 0, uid: 'u_anillc',
+      })
+      expect(elems[2]?.text?.text).toBe('@橘宝')
+      expect(fromBinary(MentionExtraSchema, elems[2]!.text!.mention)).toMatchObject({
+        type: 2, uin: 3889004415, field5: 0, uid: 'u__iTk3Im8Cl9xUyJ6bUuC1Q',
+      })
+      expect(elems[3]?.text?.text).toBe(' 做成一个我打开就能看的网页')
+
+      const secondFramePromise = receiveFrame()
+      const secondManifest = Buffer.from(JSON.stringify({
+        conversationId: '2:280405790',
+        replyToId: '7720867236045020740',
+        replyToSequence: '857686',
+        originRequestId: 'http-reply-mention-857689',
+        parts: [{
+          type: 'text',
+          text: '@橘宝 做成一个我打开就能看的网页',
+          entities: [{ type: 'mention', offset: 0, length: 3, userId: 'u__iTk3Im8Cl9xUyJ6bUuC1Q', numericId: '3889004415' }],
+        }],
+      })).toString('base64url')
+      const secondResponsePromise = fetch(`${base}/messages`, {
+        method: 'POST',
+        headers: { 'x-qqnt-manifest': secondManifest },
+        body: new Uint8Array(),
+      })
+      await vi.waitFor(() => expect(releaseSecondPacket).toBeTypeOf('function'))
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      releaseSecondPacket()
+
+      const [secondResponse, secondFrame] = await Promise.all([secondResponsePromise, secondFramePromise])
+      expect(secondResponse.status, await secondResponse.clone().text()).toBe(200)
+      await expect(secondResponse.json()).resolves.toMatchObject({
+        id: '7720870061950824812',
+        msgSeq: '857689',
+        originRequestId: 'http-reply-mention-857689',
+      })
+      expect(secondFrame.event).toMatchObject({
+        type: 'message',
+        message: {
+          id: '7720870061950824812',
+          originRequestId: 'http-reply-mention-857689',
+        },
+      })
+    } finally {
+      socket.close()
+      await once(socket, 'close')
+    }
   })
 
   it('sends favorite stickers end-to-end over HTTP with passive digest warming, fast-upload skip, file-cache Highway reuse, and picSubType prepare', async () => {

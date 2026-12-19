@@ -490,6 +490,7 @@ export class QQKernelBridge {
     conversationId: string
     pending: ReturnType<typeof deferred<MsgRecord>>
     accepted: ReturnType<typeof deferred<void>>
+    sequenceReady?: ReturnType<typeof deferred<void>>
     minimumStatus: number
     startedAt: number
     expectedSequence?: string
@@ -962,6 +963,7 @@ export class QQKernelBridge {
     for (const item of this.pendingUnassigned) {
       item.pending.reject(new Error('QQNT session detached'))
       item.accepted.resolve()
+      item.sequenceReady?.resolve()
     }
     this.pendingMessages.clear()
     this.pendingAcceptances.clear()
@@ -3172,10 +3174,12 @@ export class QQKernelBridge {
         expectedMediaMd5: firstMediaMd5,
         expectedSticker,
       }
+      const sequenceReady = !voicePtt && !groupFilePart ? deferred<void>() : undefined
       const pendingEntry: typeof this.pendingUnassigned[number] = {
         conversationId: conversationId(conversation.chatType, conversation.peerUid),
         pending,
         accepted,
+        sequenceReady,
         minimumStatus,
         startedAt,
         ...expected,
@@ -3218,6 +3222,7 @@ export class QQKernelBridge {
         if (expectedSequence && expectedSequence !== '0') {
           pendingEntry.expectedSequence = expectedSequence
         }
+        sequenceReady?.resolve()
         const confirmationPoll = this.pollSentMessage(
           conversation,
           expected,
@@ -3238,6 +3243,7 @@ export class QQKernelBridge {
         this.rememberClaimedSendMessage(record.msgId)
         this.rememberMessageOrigin(record.msgId, manifest.originRequestId)
       } finally {
+        sequenceReady?.resolve()
         pollController.abort()
         this.pendingMessages.delete(id)
         this.pendingAcceptances.delete(id)
@@ -6518,35 +6524,64 @@ export class QQKernelBridge {
         pending.resolve(record)
       } else if (record.msgId !== '0') {
         const id = conversationId(record.chatType, record.peerUid)
-        let index = this.pendingUnassigned.findIndex((item) => item.assignedMessageId === record.msgId)
-        const canClaimUnassigned = !isGrayTipRecord(record) && !this.claimedSendMessageIds.has(record.msgId)
-        if (index < 0 && canClaimUnassigned && outgoing && record.sendStatus >= 2 && record.msgSeq && record.msgSeq !== '0') {
-          index = this.pendingUnassigned.findIndex((item) =>
+        const findPendingIndex = (): number => {
+          let idx = this.pendingUnassigned.findIndex((item) => item.assignedMessageId === record.msgId)
+          const canClaimUnassigned = !isGrayTipRecord(record) && !this.claimedSendMessageIds.has(record.msgId)
+          if (idx < 0 && canClaimUnassigned && outgoing && record.sendStatus >= 2 && record.msgSeq && record.msgSeq !== '0') {
+            idx = this.pendingUnassigned.findIndex((item) =>
+              !item.assignedMessageId
+              && item.conversationId === id
+              && item.expectedSequence === record.msgSeq
+              && matchesPendingMedia(record, item))
+          }
+          if (idx < 0 && canClaimUnassigned && outgoing) idx = this.pendingUnassigned.findIndex((item) =>
             !item.assignedMessageId
             && item.conversationId === id
-            && item.expectedSequence === record.msgSeq
+            && Number(record.msgTime) >= item.startedAt - 2
+            && matchesPendingSequence(record, item)
+            && matchesPendingText(record, item)
             && matchesPendingMedia(record, item))
+          // 图片和表情在首次 `onAddSendMsg` 时可能尚未包含媒体元素，按会话顺序认领最早的待确认发送。
+          if (idx < 0 && canClaimUnassigned && outgoing && source === 'onAddSendMsg' && record.sendStatus >= 1) {
+            idx = this.pendingUnassigned.findIndex((item) =>
+              !item.assignedMessageId
+              && item.conversationId === id
+              && matchesPendingSequence(record, item))
+          }
+          // 发送失败回调可能不含媒体元素，同样关联到同会话最早的待确认请求以立即报错返回。
+          if (idx < 0 && canClaimUnassigned && outgoing && record.sendStatus === 0) {
+            idx = this.pendingUnassigned.findIndex((item) =>
+              !item.assignedMessageId
+              && item.conversationId === id
+              && matchesPendingSequence(record, item))
+          }
+          return idx
         }
-        if (index < 0 && canClaimUnassigned && outgoing) index = this.pendingUnassigned.findIndex((item) =>
-          !item.assignedMessageId
-          && item.conversationId === id
-          && Number(record.msgTime) >= item.startedAt - 2
-          && matchesPendingSequence(record, item)
-          && matchesPendingText(record, item)
-          && matchesPendingMedia(record, item))
-        // 图片和表情在首次 `onAddSendMsg` 时可能尚未包含媒体元素，按会话顺序认领最早的待确认发送。
-        if (index < 0 && canClaimUnassigned && outgoing && source === 'onAddSendMsg' && record.sendStatus >= 1) {
-          index = this.pendingUnassigned.findIndex((item) =>
+        let index = findPendingIndex()
+        // `onRecvMsg` 广播可能早于 `MessageSvc.PbSendMsg` 回包到达；
+        // 若 QQ 侧规范化或改写了文本导致内容先行匹配失败，先短暂等待同会话在途发送拿回 `expectedSequence`
+        // 再按 seq 精确认领，避免在附加 `originRequestId` 前就把本人回显提前推给上游。
+        if (index < 0 && !isGrayTipRecord(record) && !this.claimedSendMessageIds.has(record.msgId)
+          && outgoing && record.sendStatus >= 2 && record.msgSeq && record.msgSeq !== '0') {
+          const remaining = new Set(this.pendingUnassigned.filter((item) =>
             !item.assignedMessageId
+            && !item.expectedSequence
+            && item.sequenceReady
             && item.conversationId === id
-            && matchesPendingSequence(record, item))
-        }
-        // 发送失败回调可能不含媒体元素，同样关联到同会话最早的待确认请求以立即报错返回。
-        if (index < 0 && canClaimUnassigned && outgoing && record.sendStatus === 0) {
-          index = this.pendingUnassigned.findIndex((item) =>
-            !item.assignedMessageId
-            && item.conversationId === id
-            && matchesPendingSequence(record, item))
+            && matchesPendingMedia(record, item)))
+          const deadline = Date.now() + 1_500
+          while (index < 0 && remaining.size > 0) {
+            const waitMs = deadline - Date.now()
+            if (waitMs <= 0) break
+            const settled = await withTimeout(
+              Promise.race([...remaining].map((item) => item.sequenceReady!.promise.then(() => item))),
+              waitMs,
+              'wait for pending send sequence',
+            ).catch(() => undefined)
+            if (!settled) break
+            remaining.delete(settled)
+            index = findPendingIndex()
+          }
         }
         if (index >= 0) {
           logMessageEvent()
@@ -6937,7 +6972,8 @@ export class QQKernelBridge {
         })
         if (signal.aborted) throw signal.reason ?? new Error('send confirmation polling aborted')
         // `getMsgsBySeqAndCount(..., seq, 1, true, true)` 按 `msgSeq <= seq` 倒序取 1 条；
-        // 新消息尚未入库时会返回上一条历史消息，必须严格校验精确 seq、内容与未认领状态。
+        // 新消息尚未入库时会返回上一条历史消息，必须严格校验精确 seq、本人发送与未认领状态；
+        // 当 sendStatus >= 2 且精确命中本次发送序号时，允许 QQ 侧改写文本（与 `onMessages` 按序号认领一致）。
         const found = hinted.msgList.find((record) =>
           record.msgId !== '0'
           && record.msgSeq === sequenceHint
@@ -6945,8 +6981,9 @@ export class QQKernelBridge {
           && !this.isSendMessageClaimedByOther(record.msgId, owner)
           && (record.senderUid === this.config?.selfUid || SEND_FROM_SELF.has(record.sendType))
           && (record.sendStatus === 0 || (
-            matchesPendingText(record, expected)
-            && matchesPendingMedia(record, expected)
+            matchesPendingMedia(record, expected)
+            && (matchesPendingText(record, expected)
+              || (record.sendStatus >= 2 && (conversation.chatType === CHAT_GROUP || Number(record.msgTime) >= startedAt - 2)))
           )))
         if (found?.sendStatus === 0) {
           this.rememberClaimedSendMessage(found.msgId)
@@ -6976,8 +7013,9 @@ export class QQKernelBridge {
         && (record.senderUid === this.config?.selfUid || SEND_FROM_SELF.has(record.sendType))
         && matchesPendingSequence(record, { expectedSequence: sequenceHint })
         && (record.sendStatus === 0 || (
-          matchesPendingText(record, expected)
-          && matchesPendingMedia(record, expected)
+          matchesPendingMedia(record, expected)
+          && (matchesPendingText(record, expected)
+            || Boolean(sequenceHint && sequenceHint !== '0' && record.sendStatus >= 2 && record.msgSeq === sequenceHint))
         )))
       if (found?.sendStatus === 0) {
         this.rememberClaimedSendMessage(found.msgId)
@@ -8283,12 +8321,22 @@ export class QQKernelBridge {
       }
     }
     const config = this.requireConfig()
+    let senderUid = source?.senderUid || undefined
+    if (!senderUid && source?.senderUin) {
+      senderUid = await this.resolveUserId(source.senderUin).catch(() => undefined)
+    }
+    const senderName = source?.sendMemberName?.trim()
+      || source?.sendNickName?.trim()
+      || source?.sendRemarkName?.trim()
+      || source?.senderUin
+      || undefined
     return { kind: 'reply', reply: {
       messageId: source?.msgId ?? messageId ?? '',
       sequence: source?.msgSeq ?? sequenceHint,
       clientSequence: source?.msgSeq ?? sequenceHint,
       senderUin: source?.senderUin,
-      senderUid: source?.senderUid,
+      senderUid,
+      senderName,
       receiverUid: source
         ? SEND_FROM_SELF.has(source.sendType) || source.senderUid === config.selfUid
             ? conversation.peerUid
@@ -10022,6 +10070,11 @@ function directTextParts(part: QQTextPart): DirectMessagePart[] {
       parts.push({
         kind: 'mention', text: content,
         userUid: entity.userId, userUin: entity.numericId,
+      })
+    } else if (entity.type === 'mention-all') {
+      parts.push({
+        kind: 'mention', text: content,
+        userUid: 'all', all: true,
       })
     } else {
       const faceIndex = Number(entity.faceId)
