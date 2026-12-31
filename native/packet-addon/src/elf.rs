@@ -29,6 +29,9 @@ const DT_RELA: i64 = 7;
 const DT_RELASZ: i64 = 8;
 const DT_RELAENT: i64 = 9;
 const R_X86_64_RELATIVE: u32 = 8;
+const R_AARCH64_RELATIVE: u32 = 1027;
+const EM_X86_64: u16 = 62;
+const EM_AARCH64: u16 = 183;
 
 const DW_EH_PE_OMIT: u8 = 0xff;
 const DW_EH_PE_ABSPTR: u8 = 0x00;
@@ -46,6 +49,8 @@ const DW_EH_PE_INDIRECT: u8 = 0x80;
 
 #[cfg(target_os = "linux")]
 const LOCATOR_NAME: &str = "linux-xref-v1";
+const AARCH64_LOCATOR_NAME: &str = "linux-aarch64-xref-v1";
+const AARCH64_SEND_NAME: &[u8] = b"sendSsoCmdReqByContend\0";
 const RESPONSE_ANCHORS: [(&str, &[u8]); 3] = [
     ("result", b"result\0"),
     ("errMsg", b"errMsg\0"),
@@ -130,6 +135,13 @@ struct Rela {
 pub struct ElfImage<'a> {
     bytes: &'a [u8],
     program_headers: Vec<ProgramHeader>,
+    arch: Arch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Arch {
+    X86_64,
+    Aarch64,
 }
 
 impl<'a> ElfImage<'a> {
@@ -142,13 +154,17 @@ impl<'a> ElfImage<'a> {
             || bytes[5] != 1
             || bytes[6] != 1
             || read_u16(bytes, 16)? != 3
-            || read_u16(bytes, 18)? != 62
             || read_u32(bytes, 20)? != 1
             || read_u16(bytes, 52)? != ELF_HEADER_SIZE as u16
             || read_u16(bytes, 54)? != PROGRAM_HEADER_SIZE as u16
         {
             return Err(ElfError::UnsupportedElf);
         }
+        let arch = match read_u16(bytes, 18)? {
+            EM_X86_64 => Arch::X86_64,
+            EM_AARCH64 => Arch::Aarch64,
+            _ => return Err(ElfError::UnsupportedElf),
+        };
 
         let program_offset =
             usize::try_from(read_u64(bytes, 32)?).map_err(|_| ElfError::Truncated)?;
@@ -178,7 +194,12 @@ impl<'a> ElfImage<'a> {
         Ok(Self {
             bytes,
             program_headers,
+            arch,
         })
+    }
+
+    pub fn arch(&self) -> Arch {
+        self.arch
     }
 
     pub fn build_id(&self) -> Result<Vec<u8>, ElfError> {
@@ -477,6 +498,145 @@ impl<'a> ElfImage<'a> {
             .collect()
     }
 
+    fn is_executable(&self, address: u64) -> bool {
+        self.program_headers.iter().any(|header| {
+            header.kind == PT_LOAD
+                && header.flags & PF_X != 0
+                && address >= header.virtual_address
+                && address
+                    < header
+                        .virtual_address
+                        .saturating_add(header.memory_size)
+        })
+    }
+
+    fn readable_matches(&self, needle: &[u8]) -> Vec<u64> {
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let mut matches = Vec::new();
+        for header in self
+            .program_headers
+            .iter()
+            .filter(|header| header.kind == PT_LOAD && header.flags & PF_R != 0)
+        {
+            let Ok(start) = usize::try_from(header.offset) else {
+                continue;
+            };
+            let Some(end) = usize::try_from(header.file_size)
+                .ok()
+                .and_then(|size| start.checked_add(size))
+                .filter(|end| *end <= self.bytes.len())
+            else {
+                continue;
+            };
+            for (relative, bytes) in self.bytes[start..end].windows(needle.len()).enumerate() {
+                if bytes == needle {
+                    if let Some(address) = header
+                        .virtual_address
+                        .checked_add(u64::try_from(relative).unwrap_or(u64::MAX))
+                    {
+                        matches.push(address);
+                    }
+                }
+            }
+        }
+        matches
+    }
+
+    fn relative_relocations(&self) -> Result<BTreeMap<u64, u64>, ElfError> {
+        let entries = self.rela_entries()?;
+        let mut map = BTreeMap::new();
+        for entry in entries.iter() {
+            if entry.info >> 32 == 0
+                && entry.info as u32 == R_AARCH64_RELATIVE
+                && entry.addend >= 0
+            {
+                map.insert(entry.offset, entry.addend as u64);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Every ADRP+ADD pair inside `[begin, end)` that yields an address; returns `(xref_pc, target)`.
+    fn aarch64_adrp_add_refs(&self, begin: u64, end: u64) -> Vec<(u64, u64)> {
+        let size = end.saturating_sub(begin);
+        if size == 0 || size > MAX_FUNCTION_SIZE * 64 {
+            return Vec::new();
+        }
+        let Ok(length) = usize::try_from(size) else {
+            return Vec::new();
+        };
+        let Ok(bytes) = self.bytes_at(begin, length) else {
+            return Vec::new();
+        };
+        aarch64_scan_adrp_add(bytes, begin, None)
+    }
+
+    fn aarch64_adrp_add_xrefs(&self, targets: &BTreeSet<u64>) -> BTreeMap<u64, Vec<u64>> {
+        let mut xrefs: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        if targets.is_empty() {
+            return xrefs;
+        }
+        for header in self
+            .program_headers
+            .iter()
+            .filter(|header| header.kind == PT_LOAD && header.flags & PF_X != 0)
+        {
+            let Ok(start) = usize::try_from(header.offset) else {
+                continue;
+            };
+            let Some(end) = usize::try_from(header.file_size)
+                .ok()
+                .and_then(|size| start.checked_add(size))
+                .filter(|end| *end <= self.bytes.len())
+            else {
+                continue;
+            };
+            let pairs = aarch64_scan_adrp_add(&self.bytes[start..end], header.virtual_address, Some(targets));
+            for (pc, target) in pairs {
+                xrefs.entry(target).or_default().push(pc);
+            }
+        }
+        xrefs
+    }
+
+    fn aarch64_bl_calls(&self, function: FunctionRange) -> Vec<(u64, u64)> {
+        let function_size = function.end.saturating_sub(function.begin);
+        if function_size > MAX_FUNCTION_SIZE {
+            return Vec::new();
+        }
+        let Ok(length) = usize::try_from(function_size) else {
+            return Vec::new();
+        };
+        let Ok(bytes) = self.bytes_at(function.begin, length) else {
+            return Vec::new();
+        };
+        let mut calls = Vec::new();
+        for (index, word) in bytes.chunks_exact(4).enumerate() {
+            let instruction = u32::from_le_bytes(word.try_into().unwrap());
+            if instruction & 0xFC00_0000 == 0x9400_0000 {
+                let immediate = (((instruction & 0x03FF_FFFF) << 6) as i32) >> 6;
+                let pc = function.begin + u64::try_from(index).unwrap_or(0) * 4;
+                calls.push((pc, pc.wrapping_add(((i64::from(immediate)) << 2) as u64)));
+            }
+        }
+        calls
+    }
+
+    fn aarch64_prologue_hookable(&self, address: u64) -> bool {
+        let Ok(bytes) = self.bytes_at(address, 16) else {
+            return false;
+        };
+        for word in bytes.chunks_exact(4) {
+            let instruction = u32::from_le_bytes(word.try_into().unwrap());
+            if aarch64_pc_relative(instruction) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn unwind_functions(&self) -> Result<Vec<FunctionRange>, ElfError> {
         let headers: Vec<_> = self
             .program_headers
@@ -563,6 +723,418 @@ impl<'a> ElfImage<'a> {
     }
 }
 
+fn decode_adrp(word: u32, pc: u64) -> Option<(u32, u64)> {
+    if word & 0x9F00_0000 != 0x9000_0000 {
+        return None;
+    }
+    let immlo = u64::from((word >> 29) & 3);
+    let immhi = u64::from((word >> 5) & 0x7_ffff);
+    let imm = (immhi << 2) | immlo;
+    let signed = if imm & (1 << 20) != 0 {
+        imm | !((1u64 << 21) - 1)
+    } else {
+        imm
+    };
+    let page = (pc & !0xfff).wrapping_add(signed.wrapping_shl(12));
+    Some((word & 31, page))
+}
+
+fn aarch64_scan_adrp_add(
+    bytes: &[u8],
+    base: u64,
+    targets: Option<&BTreeSet<u64>>,
+) -> Vec<(u64, u64)> {
+    let mut pairs = Vec::new();
+    let count = bytes.len() / 4;
+    for index in 0..count {
+        let word = u32::from_le_bytes(bytes[index * 4..index * 4 + 4].try_into().unwrap());
+        if word & 0x9F00_0000 != 0x9000_0000 {
+            continue;
+        }
+        let pc = base + (index as u64) * 4;
+        let Some((rd, page)) = decode_adrp(word, pc) else {
+            continue;
+        };
+        for step in 1..=4usize {
+            if index + step >= count {
+                break;
+            }
+            let next = u32::from_le_bytes(
+                bytes[(index + step) * 4..(index + step) * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            if next & 0x7F80_0000 != 0x1100_0000 {
+                continue;
+            }
+            if (next >> 5) & 31 != rd {
+                continue;
+            }
+            let mut immediate = (next >> 10) & 0xfff;
+            if (next >> 22) & 1 != 0 {
+                immediate <<= 12;
+            }
+            let target = page.wrapping_add(u64::from(immediate));
+            if targets.is_none_or(|set| set.contains(&target)) {
+                pairs.push((pc, target));
+            }
+            break;
+        }
+    }
+    pairs
+}
+
+fn aarch64_pc_relative(word: u32) -> bool {
+    if word & 0x7C00_0000 == 0x1400_0000 {
+        return true;
+    }
+    if word & 0xFF00_0000 == 0x5400_0000 {
+        return true;
+    }
+    if word & 0x7F00_0000 == 0x3400_0000 || word & 0x7F00_0000 == 0x3600_0000 {
+        return true;
+    }
+    if word & 0x9F00_0000 == 0x1000_0000 || word & 0x9F00_0000 == 0x9000_0000 {
+        return true;
+    }
+    matches!(
+        word & 0xFF00_0000,
+        0x1800_0000 | 0x5800_0000 | 0x9800_0000 | 0xD800_0000
+    )
+}
+
+fn aarch64_string_at(image: &ElfImage<'_>, address: u64) -> Option<String> {
+    let bytes = image.bytes_at(address, 256).ok()?;
+    let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+    std::str::from_utf8(&bytes[..end]).ok().map(str::to_owned)
+}
+
+fn read_relocated_ptr(
+    image: &ElfImage<'_>,
+    relocs: &BTreeMap<u64, u64>,
+    address: u64,
+) -> Option<u64> {
+    if let Some(value) = relocs.get(&address) {
+        return Some(*value);
+    }
+    let bytes = image.bytes_at(address, 8).ok()?;
+    read_u64(bytes, 0).ok()
+}
+
+fn aarch64_typeinfo_name(
+    image: &ElfImage<'_>,
+    relocs: &BTreeMap<u64, u64>,
+    typeinfo: u64,
+) -> Option<String> {
+    let name_ptr = read_relocated_ptr(image, relocs, typeinfo.checked_add(8)?)?;
+    aarch64_string_at(image, name_ptr)
+}
+
+fn shared_ptr_emplace_token(name: &str) -> Option<String> {
+    let marker = "shared_ptr_emplaceI";
+    let start = name.find(marker)? + marker.len();
+    let rest = &name[start..];
+    let end = rest.find("NS_9allocator")?;
+    (end > 0).then(|| rest[..end].to_owned())
+}
+
+fn aarch64_resolver_path(
+    image: &ElfImage<'_>,
+    functions: &[FunctionRange],
+    resolver_flags: &BTreeMap<u64, u8>,
+    start: u64,
+) -> Option<Vec<u64>> {
+    use std::collections::VecDeque;
+
+    let mut parent: BTreeMap<u64, Option<u64>> = BTreeMap::new();
+    let mut queue = VecDeque::new();
+    parent.insert(start, None);
+    queue.push_back(start);
+    let mut found = None;
+    while let Some(function) = queue.pop_front() {
+        if found.is_some() {
+            break;
+        }
+        let mut depth = 0usize;
+        let mut cursor = function;
+        while let Some(Some(previous)) = parent.get(&cursor) {
+            cursor = *previous;
+            depth += 1;
+        }
+        if depth >= 3 {
+            continue;
+        }
+        let Some(range) = function_starting(functions, function) else {
+            continue;
+        };
+        let mut successors = Vec::new();
+        for (_, target) in image.aarch64_bl_calls(range) {
+            if function_starting(functions, target).is_some() {
+                successors.push(target);
+            }
+        }
+        for (_, target) in image.aarch64_adrp_add_refs(range.begin, range.end) {
+            if function_starting(functions, target).is_some() {
+                successors.push(target);
+            }
+        }
+        for successor in successors {
+            if parent.contains_key(&successor) {
+                continue;
+            }
+            parent.insert(successor, Some(function));
+            if resolver_flags.get(&successor).copied().unwrap_or(0) & 7 == 7 {
+                found = Some(successor);
+                break;
+            }
+            queue.push_back(successor);
+        }
+    }
+    let resolver = found?;
+    let mut path = vec![resolver];
+    let mut cursor = resolver;
+    while let Some(Some(previous)) = parent.get(&cursor) {
+        path.push(*previous);
+        cursor = *previous;
+    }
+    path.reverse();
+    (path.len() >= 2).then_some(path)
+}
+
+fn locate_receive_function_aarch64(image: &ElfImage<'_>, functions: &[FunctionRange]) -> u64 {
+    let Some(anchor) = unique(image.readable_matches(RECEIVE_ANCHOR)) else {
+        return 0;
+    };
+    let xrefs = image.aarch64_adrp_add_xrefs(&BTreeSet::from([anchor]));
+    let Some(xref) = unique(xrefs.get(&anchor).cloned().unwrap_or_default()) else {
+        return 0;
+    };
+    let Some(function) = function_containing(functions, xref) else {
+        return 0;
+    };
+    image
+        .aarch64_prologue_hookable(function.begin)
+        .then_some(function.begin)
+        .unwrap_or(0)
+}
+
+fn verify_locator_permissions_aarch64(
+    image: &ElfImage<'_>,
+    located: &LocatedPacketBinding,
+) -> Result<(), ElfError> {
+    for address in [
+        located.anchor_xref_rva,
+        located.napi_callback_rva,
+        located.converter_rva,
+        located.result_xref_rva,
+        located.err_msg_xref_rva,
+        located.rsp_xref_rva,
+        located.response_table_xref_rva,
+        located.response_action_rva,
+        located.dispatch_helper_rva,
+        located.resolver_thunk_rva,
+        located.resolve_action_rva,
+        located.receive_rva,
+    ] {
+        if address == 0 || !image.is_executable(address) {
+            return Err(ElfError::LocatorPermissions);
+        }
+    }
+    Ok(())
+}
+
+fn locate_packet_binding_aarch64(image: &ElfImage<'_>) -> Result<LocatedPacketBinding, ElfError> {
+    const SEND_METHOD_NAME: &[u8] = b"sendSsoCmdReqByContend\0";
+    let functions = image.unwind_functions()?;
+    let relocs = image.relative_relocations()?;
+    let mut reverse: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (offset, addend) in relocs.iter() {
+        reverse.entry(*addend).or_default().push(*offset);
+    }
+
+    let mut callbacks = BTreeSet::new();
+    let mut callback_names = BTreeSet::new();
+    for address in image.readable_matches(SEND_METHOD_NAME) {
+        let Some(offsets) = reverse.get(&address) else {
+            continue;
+        };
+        for offset in offsets {
+            let Ok(bytes) = image.bytes_at(offset.wrapping_add(0x10), 8) else {
+                continue;
+            };
+            let Ok(method) = read_u64(bytes, 0) else {
+                continue;
+            };
+            if function_starting(&functions, method).is_some() {
+                callbacks.insert(method);
+                callback_names.insert(address);
+            }
+        }
+    }
+    let napi_callback_rva =
+        unique(callbacks.into_iter().collect()).ok_or(ElfError::SendAnchorScan)?;
+    let anchor_rva = unique(callback_names.into_iter().collect()).ok_or(ElfError::SendAnchorScan)?;
+    let callback = function_starting(&functions, napi_callback_rva).ok_or(ElfError::NapiCallbackScan)?;
+
+    let mut name_xrefs = image
+        .aarch64_adrp_add_xrefs(&BTreeSet::from([anchor_rva]))
+        .remove(&anchor_rva)
+        .unwrap_or_default();
+    name_xrefs.retain(|pc| *pc >= callback.begin && *pc < callback.end);
+    let anchor_xref_rva = name_xrefs.into_iter().min().ok_or(ElfError::SendAnchorXref)?;
+
+    let calls = image.aarch64_bl_calls(callback);
+    let mut converters = BTreeSet::new();
+    for pair in calls.windows(2) {
+        let (first_pc, first_target) = pair[0];
+        let (second_pc, second_target) = pair[1];
+        if first_target != second_target {
+            continue;
+        }
+        if !(8..=32).contains(&second_pc.saturating_sub(first_pc)) {
+            continue;
+        }
+        let Some(function) = function_starting(&functions, first_target) else {
+            continue;
+        };
+        if image.aarch64_bl_calls(function).is_empty() {
+            continue;
+        }
+        converters.insert(first_target);
+    }
+    let converter_rva = unique(converters.into_iter().collect()).ok_or(ElfError::ConverterScan)?;
+
+    let result_addrs: BTreeSet<u64> = image.readable_matches(b"result\0").into_iter().collect();
+    let err_addrs: BTreeSet<u64> = image.readable_matches(b"errMsg\0").into_iter().collect();
+    let rsp_addrs: BTreeSet<u64> = image.readable_matches(b"rsp\0").into_iter().collect();
+    let mut all_addrs = BTreeSet::new();
+    all_addrs.extend(result_addrs.iter().copied());
+    all_addrs.extend(err_addrs.iter().copied());
+    all_addrs.extend(rsp_addrs.iter().copied());
+    let string_xrefs = image.aarch64_adrp_add_xrefs(&all_addrs);
+    let mut resolver_flags: BTreeMap<u64, u8> = BTreeMap::new();
+    for (target, pcs) in string_xrefs.iter() {
+        let bit = if result_addrs.contains(target) {
+            1u8
+        } else if err_addrs.contains(target) {
+            2u8
+        } else {
+            4u8
+        };
+        for pc in pcs {
+            if let Some(function) = function_containing(&functions, *pc) {
+                *resolver_flags.entry(function.begin).or_default() |= bit;
+            }
+        }
+    }
+
+    struct ResponseMatch {
+        table_xref: u64,
+        table_rva: u64,
+        action_slot: u64,
+        action: u64,
+        path: Vec<u64>,
+    }
+    let mut matches: Vec<ResponseMatch> = Vec::new();
+    for (xref_pc, target) in image.aarch64_adrp_add_refs(callback.begin, callback.end) {
+        if image.is_executable(target) {
+            continue;
+        }
+        let Some(typeinfo) = relocs.get(&target.wrapping_sub(8)).copied() else {
+            continue;
+        };
+        let Some(control_name) = aarch64_typeinfo_name(image, &relocs, typeinfo) else {
+            continue;
+        };
+        let Some(token) = shared_ptr_emplace_token(&control_name) else {
+            continue;
+        };
+        let mut interface_vtables = Vec::new();
+        for (offset, addend) in relocs.iter() {
+            if aarch64_typeinfo_name(image, &relocs, *addend).as_deref() == Some(token.as_str()) {
+                interface_vtables.push(offset.wrapping_add(8));
+            }
+        }
+        for vtable in interface_vtables {
+            for index in 0..8u64 {
+                let slot = vtable.wrapping_add(index * 8);
+                let Some(candidate) = read_relocated_ptr(image, &relocs, slot) else {
+                    continue;
+                };
+                if function_starting(&functions, candidate).is_none() {
+                    continue;
+                }
+                if let Some(path) =
+                    aarch64_resolver_path(image, &functions, &resolver_flags, candidate)
+                {
+                    matches.push(ResponseMatch {
+                        table_xref: xref_pc,
+                        table_rva: vtable,
+                        action_slot: slot,
+                        action: candidate,
+                        path,
+                    });
+                }
+            }
+        }
+    }
+    if matches.len() != 1 {
+        return Err(ElfError::ResolverScan);
+    }
+    let response = matches.pop().unwrap();
+    let resolve_action_rva = *response.path.last().unwrap();
+    let resolver_range =
+        function_starting(&functions, resolve_action_rva).ok_or(ElfError::ResolverScan)?;
+
+    let pick = |addresses: &BTreeSet<u64>| -> Result<(u64, u64), ElfError> {
+        let mut selected = Vec::new();
+        for (target, pcs) in string_xrefs.iter() {
+            if !addresses.contains(target) {
+                continue;
+            }
+            for pc in pcs {
+                if *pc >= resolver_range.begin && *pc < resolver_range.end {
+                    selected.push((*target, *pc));
+                }
+            }
+        }
+        unique(selected).ok_or(ElfError::ResolverScan)
+    };
+    let (result_anchor_rva, result_xref_rva) = pick(&result_addrs)?;
+    let (err_msg_anchor_rva, err_msg_xref_rva) = pick(&err_addrs)?;
+    let (rsp_anchor_rva, rsp_xref_rva) = pick(&rsp_addrs)?;
+
+    let dispatch_helper_rva = response.path.get(1).copied().unwrap_or(0);
+    let resolver_thunk_rva = if response.path.len() >= 3 {
+        response.path[response.path.len() - 2]
+    } else {
+        0
+    };
+
+    let located = LocatedPacketBinding {
+        receive_rva: locate_receive_function_aarch64(image, &functions),
+        anchor_rva,
+        anchor_xref_rva,
+        napi_callback_rva,
+        converter_rva,
+        result_anchor_rva,
+        result_xref_rva,
+        err_msg_anchor_rva,
+        err_msg_xref_rva,
+        rsp_anchor_rva,
+        rsp_xref_rva,
+        response_table_xref_rva: response.table_xref,
+        response_table_rva: response.table_rva,
+        response_action_slot_rva: response.action_slot,
+        response_action_rva: response.action,
+        dispatch_helper_rva,
+        resolver_thunk_rva,
+        resolve_action_rva,
+    };
+    verify_locator_permissions_aarch64(image, &located)?;
+    Ok(located)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LocatedPacketBinding {
     receive_rva: u64,
@@ -624,6 +1196,16 @@ struct ResponseChain {
 }
 
 fn locate_packet_binding(
+    image: &ElfImage<'_>,
+    send_anchor: &[u8],
+) -> Result<LocatedPacketBinding, ElfError> {
+    match image.arch() {
+        Arch::X86_64 => locate_packet_binding_x86(image, send_anchor),
+        Arch::Aarch64 => locate_packet_binding_aarch64(image),
+    }
+}
+
+fn locate_packet_binding_x86(
     image: &ElfImage<'_>,
     send_anchor: &[u8],
 ) -> Result<LocatedPacketBinding, ElfError> {
@@ -858,15 +1440,23 @@ pub fn probe_packet_binding(send_anchor: &[u8]) -> Result<PacketBindingProbe, El
     let image = ElfImage::parse(&bytes)?;
     let located = locate_packet_binding(&image, send_anchor)?;
 
+    let anchor_expected: Vec<u8> = match image.arch() {
+        Arch::X86_64 => send_anchor.to_vec(),
+        Arch::Aarch64 => image.bytes_at(located.anchor_rva, AARCH64_SEND_NAME.len())?.to_vec(),
+    };
     verify_loaded_bytes(
         &image,
         module.base,
         located.anchor_rva,
-        send_anchor,
+        &anchor_expected,
         "anchor",
     )?;
     if located.receive_rva != 0 {
-        let expected = image.bytes_at(located.receive_rva, RECEIVE_PROLOGUE.len())?;
+        let receive_length = match image.arch() {
+            Arch::X86_64 => RECEIVE_PROLOGUE.len(),
+            Arch::Aarch64 => 16,
+        };
+        let expected = image.bytes_at(located.receive_rva, receive_length)?;
         verify_loaded_bytes(
             &image,
             module.base,
@@ -875,21 +1465,25 @@ pub fn probe_packet_binding(send_anchor: &[u8]) -> Result<PacketBindingProbe, El
             "receive",
         )?;
     }
+    let xref_length = match image.arch() {
+        Arch::X86_64 => 7usize,
+        Arch::Aarch64 => 8usize,
+    };
     for (name, address, length) in [
-        ("anchor XRef", located.anchor_xref_rva, 7usize),
+        ("anchor XRef", located.anchor_xref_rva, xref_length),
         (
             "N-API callback",
             located.napi_callback_rva,
             VERIFY_PREFIX_SIZE,
         ),
         ("converter", located.converter_rva, VERIFY_PREFIX_SIZE),
-        ("result XRef", located.result_xref_rva, 7usize),
-        ("errMsg XRef", located.err_msg_xref_rva, 7usize),
-        ("rsp XRef", located.rsp_xref_rva, 7usize),
+        ("result XRef", located.result_xref_rva, xref_length),
+        ("errMsg XRef", located.err_msg_xref_rva, xref_length),
+        ("rsp XRef", located.rsp_xref_rva, xref_length),
         (
             "response table XRef",
             located.response_table_xref_rva,
-            7usize,
+            xref_length,
         ),
         (
             "response action",
@@ -919,7 +1513,10 @@ pub fn probe_packet_binding(send_anchor: &[u8]) -> Result<PacketBindingProbe, El
     Ok(PacketBindingProbe {
         module_base: module.base,
         module_path: module.path,
-        locator: LOCATOR_NAME,
+        locator: match image.arch() {
+            Arch::X86_64 => LOCATOR_NAME,
+            Arch::Aarch64 => AARCH64_LOCATOR_NAME,
+        },
         build_id: image.build_id().unwrap_or_default(),
         sha256: image.sha256(),
         anchor_rva: located.anchor_rva,

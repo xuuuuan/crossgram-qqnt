@@ -341,7 +341,11 @@ mod windows {
 // Linux inline hook：在 `process.dlopen` 阶段替换两个函数入口（开头均为 `41 57 41 56 53`，无 RIP 相对寻址，可直接搬迁至 trampoline）：
 // - converter -> shim_converter：保留入参 Node Buffer 的原始二进制内容，避免被强制转为 UTF-8。
 // - resolver -> shim_resolver：将 Promise 回调中的 protobuf `rsp` 字段封装为 `rspbuffer` Buffer，避免按 UTF-8 截断损坏。
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[path = "hook_aarch64.rs"]
+mod linux;
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod linux {
     use super::HookError;
     use crate::elf::PacketBindingProbe;
